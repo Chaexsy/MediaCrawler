@@ -18,6 +18,7 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 import asyncio
+import base64
 import hashlib
 import json
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -28,6 +29,8 @@ from playwright.async_api import BrowserContext, Page
 from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 
 import config
+from database import raw_archive
+from database import task_mapping as managed
 from base.base_crawler import AbstractApiClient
 from model.m_baidu_tieba import TiebaComment, TiebaCreator, TiebaNote
 from proxy.proxy_ip_pool import ProxyIpPool
@@ -92,6 +95,7 @@ class BaiduTieBaClient(AbstractApiClient):
         These APIs rely on logged-in browser cookies and Baidu's PC signing
         convention, while Python requests can be blocked by local proxy/TLS.
         """
+        await managed.boundary()
         await self._ensure_tieba_origin()
         params = {k: v for k, v in (params or {}).items() if v is not None}
         data = {k: v for k, v in (data or {}).items() if v is not None}
@@ -114,11 +118,20 @@ class BaiduTieBaClient(AbstractApiClient):
                     options.body = body;
                 }
                 const resp = await fetch(url, options);
-                const text = await resp.text();
-                return { status: resp.status, text };
+                const bytes = new Uint8Array(await resp.arrayBuffer());
+                const text = new TextDecoder().decode(bytes);
+                let binary = "";
+                for (const byte of bytes) binary += String.fromCharCode(byte);
+                return { status: resp.status, text, body_base64: btoa(binary),
+                    headers: Array.from(resp.headers.entries()), url: resp.url };
             }""",
             {"url": url, "method": method.upper(), "body": body},
         )
+        raw_body = base64.b64decode(response["body_base64"]) if "body_base64" in response else response["text"].encode("utf-8")
+        await raw_archive.capture("tieba", method, response.get("url", url), raw_body,
+                                  status=response["status"], headers=response.get("headers", []), source_kind="browser_fetch")
+        if managed.active() and response["status"] in (401,403,429):
+            raise managed.BoundaryExit("awaiting_login")
         if response["status"] != 200:
             raise Exception(f"Tieba PC API failed, status={response['status']}, url={url}")
         try:
@@ -235,6 +248,7 @@ class BaiduTieBaClient(AbstractApiClient):
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(1))
     async def request(self, method, url, return_ori_content=False, proxy=None, **kwargs) -> Union[str, Any]:
+        await managed.boundary()
         """
         Common request method wrapper for requests, handles request responses
         Args:
@@ -261,6 +275,9 @@ class BaiduTieBaClient(AbstractApiClient):
             **kwargs
         )
 
+        await raw_archive.capture_http("tieba", method, url, response)
+        if managed.active() and response.status_code in (401,403,429):
+            raise managed.BoundaryExit("awaiting_login")
         if response.status_code != 200:
             utils.logger.error(f"Request failed, method: {method}, url: {url}, status code: {response.status_code}")
             utils.logger.error(f"Request failed, response: {response.text}")
@@ -353,6 +370,8 @@ class BaiduTieBaClient(AbstractApiClient):
                 return False
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.pong] Check login state failed: {e}, assume not logged in")
             return False
 
@@ -422,6 +441,8 @@ class BaiduTieBaClient(AbstractApiClient):
             return notes
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.get_notes_by_keyword] Search failed: {e}")
             raise
 
@@ -446,6 +467,8 @@ class BaiduTieBaClient(AbstractApiClient):
             return note_detail
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.get_note_by_id] Failed to get post details: {e}")
             raise
 
@@ -473,6 +496,9 @@ class BaiduTieBaClient(AbstractApiClient):
         result: List[TiebaComment] = []
         current_page = 1
 
+        state = await managed.progress("comments",note_detail.note_id)
+        if managed.active() and (await managed.full("comment") or not await managed.admitted(note_detail.note_id)): return []
+        current_page = state.get("page",1)
         while note_detail.total_replay_page >= current_page and len(result) < max_count:
             utils.logger.info(
                 f"[BaiduTieBaClient.get_note_all_comments] Accessing comment API, "
@@ -505,8 +531,12 @@ class BaiduTieBaClient(AbstractApiClient):
 
                 await asyncio.sleep(crawl_interval)
                 current_page += 1
+                await managed.checkpoint("comments",note_detail.note_id,page=current_page)
+                if await managed.full("comment"): break
 
             except Exception as e:
+                if managed.active():
+                    raise
                 utils.logger.error(f"[BaiduTieBaClient.get_note_all_comments] Failed to get page {current_page} comments: {e}")
                 break
 
@@ -545,7 +575,8 @@ class BaiduTieBaClient(AbstractApiClient):
             current_page = 1
             max_sub_page_num = parment_comment.sub_comment_count // 10 + 1
 
-            while max_sub_page_num >= current_page:
+            current_page = (await managed.progress("replies",parment_comment.comment_id)).get("page",1)
+            while max_sub_page_num >= current_page and not await managed.full("comment"):
                 # Construct sub-comment URL
                 sub_comment_url = (
                     f"{self._host}/p/comment?"
@@ -565,6 +596,7 @@ class BaiduTieBaClient(AbstractApiClient):
 
                     # Get page HTML content
                     page_content = await self.playwright_page.content()
+                    await raw_archive.capture("tieba", "GET", sub_comment_url, page_content.encode("utf-8"), source_kind="browser_dom")
 
                     # Extract sub-comments
                     sub_comments = self._page_extractor.extract_tieba_note_sub_comments(
@@ -584,8 +616,11 @@ class BaiduTieBaClient(AbstractApiClient):
                     all_sub_comments.extend(sub_comments)
                     await asyncio.sleep(crawl_interval)
                     current_page += 1
+                    await managed.checkpoint("replies",parment_comment.comment_id,page=current_page)
 
                 except Exception as e:
+                    if managed.active():
+                        raise
                     utils.logger.error(
                         f"[BaiduTieBaClient.get_comments_all_sub_comments] "
                         f"Failed to get comment {parment_comment.comment_id} page {current_page} sub-comments: {e}"
@@ -640,6 +675,8 @@ class BaiduTieBaClient(AbstractApiClient):
             return notes
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.get_notes_by_tieba_name] Failed to get Tieba post list: {e}")
             raise
 
@@ -678,6 +715,8 @@ class BaiduTieBaClient(AbstractApiClient):
             return self._page_extractor.extract_creator_info_from_api(api_data)
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.get_creator_info_by_url] Failed to get creator info: {e}")
             raise
 
@@ -736,11 +775,13 @@ class BaiduTieBaClient(AbstractApiClient):
 
             # Get page content (this API returns JSON)
             page_content = await self.playwright_page.content()
+            await raw_archive.capture("tieba", "GET", creator_url, page_content.encode("utf-8"), source_kind="browser_dom")
 
             # Extract JSON data (page will contain <pre> tag or is directly JSON)
             try:
                 # Try to extract JSON from page
                 json_text = await self.playwright_page.evaluate("() => document.body.innerText")
+                await raw_archive.capture("tieba", "GET", creator_url, json_text.encode("utf-8"), source_kind="browser_text")
                 result = json.loads(json_text)
                 utils.logger.info(f"[BaiduTieBaClient.get_notes_by_creator] Successfully retrieved creator post data")
                 return result
@@ -750,6 +791,8 @@ class BaiduTieBaClient(AbstractApiClient):
                 raise Exception(f"Failed to parse JSON from creator notes page: {e}")
 
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[BaiduTieBaClient.get_notes_by_creator] Failed to get creator post list: {e}")
             raise
 
@@ -823,7 +866,9 @@ class BaiduTieBaClient(AbstractApiClient):
             raise Exception(f"Can not extract Tieba creator portrait from url: {creator_url}")
 
         result: List[TiebaNote] = []
-        page_number = 1
+        state = await managed.progress("creator")
+        if state.get("done"): return []
+        page_number = state.get("page",1)
         page_size = 20
 
         while max_note_count == 0 or len(result) < max_note_count:
@@ -849,6 +894,8 @@ class BaiduTieBaClient(AbstractApiClient):
             )
             note_detail_task = [self.get_note_by_id(thread_id) for thread_id in thread_id_list]
             notes = await asyncio.gather(*note_detail_task)
+            metrics = managed.begin_page()
+            metrics["unavailable"] = sum(note is None for note in notes)
             notes = [note for note in notes if note]
             if callback and notes:
                 await callback(notes)
@@ -856,7 +903,8 @@ class BaiduTieBaClient(AbstractApiClient):
 
             data = notes_res.get("data", {})
             has_more = int(data.get("has_more") or 0)
-            if not has_more:
+            await managed.checkpoint("creator",page=page_number+1,done=not has_more,completed_page=page_number,metrics=metrics)
+            if not has_more or await managed.full("content"):
                 break
 
             await asyncio.sleep(crawl_interval)

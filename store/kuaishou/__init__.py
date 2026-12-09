@@ -25,6 +25,7 @@
 from typing import List
 
 import config
+from config.regions import note_region
 from var import source_keyword_var
 from tools.user_hash import anonymize_user_id, mask_nickname
 
@@ -76,6 +77,7 @@ async def update_kuaishou_video(video_item: Dict):
     }
     utils.logger.info(
         f"[store.kuaishou.update_kuaishou_video] Kuaishou video id:{video_id}, title:{save_content_item.get('title')}")
+    save_content_item.update(note_region({**photo_info, **save_content_item}))
     await KuaishouStoreFactory.create_store().store_content(content_item=save_content_item)
 
 
@@ -107,6 +109,7 @@ async def update_ks_video_comment(video_id: str, comment_item: Dict):
     }
     utils.logger.info(
         f"[store.kuaishou.update_ks_video_comment] Kuaishou video comment: {comment_id}, content: {save_comment_item.get('content')}")
+    save_comment_item.update(note_region(save_comment_item))
     await KuaishouStoreFactory.create_store().store_comment(comment_item=save_comment_item)
 
 async def save_creator(user_id: str, creator: Dict):

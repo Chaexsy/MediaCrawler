@@ -19,11 +19,12 @@
 
 import asyncio
 import json
+import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from urllib.parse import quote, urlencode
 
 import httpx
-from playwright.async_api import BrowserContext, Page
+from playwright.async_api import BrowserContext, Error as PlaywrightError, Page
 from tenacity import (
     RetryError,
     retry,
@@ -34,6 +35,8 @@ from tenacity import (
 from tools.httpx_util import make_async_client
 
 import config
+from database import raw_archive
+from database import task_mapping as managed
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
@@ -42,18 +45,37 @@ if TYPE_CHECKING:
     from proxy.proxy_ip_pool import ProxyIpPool
 
 from .exception import (
+    AuthenticationError,
     DataFetchError,
     IPBlockError,
     NoteNotFoundError,
     PlatformAccessError,
+    RateLimitError,
+    VerificationRequiredError,
 )
 from .field import SearchNoteType, SearchSortType
 from .help import get_search_id
-from .extractor import XiaoHongShuExtractor
+from .extractor import XiaoHongShuExtractor, extract_share_metadata
 from .playwright_sign import sign_with_xhshow
+from .request_guard import AccountCoolingDown, AccountRateLimitExhausted, RequestGuard
 
 
 class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
+
+    @staticmethod
+    def _check_access_status(status_code: int, headers=None) -> None:
+        error_type = {
+            401: AuthenticationError,
+            403: PlatformAccessError,
+            429: RateLimitError,
+            461: VerificationRequiredError,
+            471: VerificationRequiredError,
+        }.get(status_code)
+        if error_type:
+            if error_type is VerificationRequiredError:
+                raise error_type(f"XHS request blocked with HTTP {status_code}", status_code=status_code, headers=headers)
+            # Exception messages exclude challenge identifiers and response bodies.
+            raise error_type(f"XHS request blocked with HTTP {status_code}", status_code=status_code)
 
     def __init__(
         self,
@@ -84,6 +106,9 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         self.playwright_page = playwright_page
         self.cookie_dict = cookie_dict
         self._extractor = XiaoHongShuExtractor()
+        self.request_guard = RequestGuard()
+        self.verification_handler = None
+        self.access_error = None
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
 
@@ -124,14 +149,38 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         self.headers.update(headers)
         return self.headers
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_fixed(1),
-        retry=retry_if_not_exception_type(
-            (NoteNotFoundError, IPBlockError, PlatformAccessError)
-        ),
-    )
     async def request(self, method, url, **kwargs) -> Union[str, Any]:
+        async def original_request():
+            return await self._request_once(method, url, **kwargs)
+
+        return await self._recover_request(original_request, method, url, kwargs)
+
+    async def _recover_request(self, operation, method, url, kwargs):
+        # The same lock covers pacing, verification and the replayed request.
+        async with self.request_guard.lock:
+            if self.access_error:
+                raise self.access_error
+            try:
+                try:
+                    result = await operation()
+                except VerificationRequiredError as challenge:
+                    if not managed.active() or not self.verification_handler:
+                        raise
+                    result = await self.verification_handler(operation, method, url, kwargs, challenge=challenge)
+            except (PlatformAccessError, IPBlockError, AccountCoolingDown, AccountRateLimitExhausted) as exc:
+                # Stop queued calls before they can reopen a failed verification session.
+                if managed.active():
+                    self.access_error = exc
+                    await managed.boundary()
+                    state = "login_expired" if isinstance(exc, AuthenticationError) else "access_check"
+                    await self.request_guard.record(state, "平台访问受限，请检查账号通知与原始响应", status=getattr(exc, "status_code", None))
+                raise
+            if "/selfinfo" not in url:
+                await self.request_guard.succeeded()
+            return result
+
+    async def _request_once(self, method, url, **kwargs):
+        await managed.boundary()
         """
         Wrapper for httpx common request method, processes request response
         Args:
@@ -143,25 +192,22 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
 
         """
         # Check if proxy is expired before each request
-        await self._refresh_proxy_if_expired()
+        if self._proxy_ip_pool and self._proxy_ip_pool.is_current_proxy_expired():
+            raise managed.BoundaryExit("proxy_expired")
 
         # return response.text
         return_response = kwargs.pop("return_response", False)
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
-
-        if response.status_code in {401, 403, 429}:
-            raise PlatformAccessError(
-                f"XHS request blocked with HTTP {response.status_code}"
-            )
-
-        if response.status_code == 471 or response.status_code == 461:
-            # someday someone maybe will bypass captcha
-            verify_type = response.headers["Verifytype"]
-            verify_uuid = response.headers["Verifyuuid"]
-            msg = f"CAPTCHA appeared, request failed, Verifytype: {verify_type}, Verifyuuid: {verify_uuid}, Response: {response}"
-            utils.logger.error(msg)
-            raise Exception(msg)
+        signature = kwargs.pop("_signature", None)
+        if signature:
+            uri, params, payload = signature
+            kwargs["headers"] = dict(await self._pre_headers(uri, params=params, payload=payload))
+        elif "Cookie" in kwargs.get("headers", {}):
+            kwargs["headers"] = {**kwargs["headers"], "Cookie": self.headers.get("Cookie", "")}
+        response = await self.request_guard.send(self, "xhs", method, url, client_factory=make_async_client, **kwargs)
+        if response.status_code == 429:
+            await self.request_guard.limited(response.headers.get("retry-after"))
+        self._check_access_status(response.status_code, response.headers)
+        self.check_verification_html(response.text)
 
         response_data: Optional[Dict] = None
         try:
@@ -196,6 +242,17 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             raise DataFetchError(err_msg)
 
     @staticmethod
+    def check_verification_html(text):
+        """Detect challenge shells without treating ordinary note text as a challenge."""
+        start = text.lstrip().lower()
+        if not (start.startswith("<!doctype html") or start.startswith("<html")):
+            return
+        if re.search(r'<title[^>]*>[^<]*(?:安全验证|security verification|captcha)', text, re.I) or re.search(
+            r'<(?:iframe|div)[^>]+(?:id|src)=[\"\'][^\"\']*(?:red-captcha|captcha-verify|/captcha)', text, re.I
+        ):
+            raise VerificationRequiredError("XHS returned a verification page", status_code=461)
+
+    @staticmethod
     def _build_query_string(params: Dict) -> str:
         """Build URL query string with encoding matching browser behavior (commas not encoded)"""
         parts = []
@@ -214,7 +271,6 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         Returns:
 
         """
-        headers = await self._pre_headers(uri, params)
         # Build URL manually to ensure query string encoding matches the sign string
         # (httpx's default params encoding differs from browser/XHS frontend behavior)
         if params:
@@ -223,7 +279,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             full_url = f"{self._host}{uri}"
 
         return await self.request(
-            method="GET", url=full_url, headers=headers
+            method="GET", url=full_url, _signature=(uri, params or {}, None)
         )
 
     async def post(self, uri: str, data: dict, **kwargs) -> Dict:
@@ -236,13 +292,12 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         Returns:
 
         """
-        headers = await self._pre_headers(uri, payload=data)
         json_str = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         return await self.request(
             method="POST",
             url=f"{self._host}{uri}",
             data=json_str,
-            headers=headers,
+            _signature=(uri, None, data),
             **kwargs,
         )
 
@@ -253,12 +308,33 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             Dict: User info if logged in, None otherwise
         """
         uri = "/api/sns/web/v1/user/selfinfo"
-        headers = await self._pre_headers(uri, params={})
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.get(f"{self._host}{uri}", headers=headers)
+        async def probe():
+            headers = dict(await self._pre_headers(uri, params={}))
+            response = await self.request_guard.send(self, "xhs", "GET", f"{self._host}{uri}",
+                headers=headers, client_factory=make_async_client)
+            if response.status_code == 429:
+                await self.request_guard.limited(response.headers.get("retry-after"))
+            if response.status_code == 401:
+                return None
+            self._check_access_status(response.status_code, response.headers)
             if response.status_code == 200:
-                return response.json()
-        return None
+                self.check_verification_html(response.text)
+                payload = response.json()
+                if str(payload.get("code")) == str(self.IP_ERROR_CODE):
+                    raise IPBlockError(self.IP_ERROR_STR)
+                if str(payload.get("code")) == str(self.SECURITY_LIMIT_CODE):
+                    raise PlatformAccessError("XHS account security restriction, code: 300011")
+                if not payload.get("success"):
+                    utils.logger.warning(
+                        "[XiaoHongShuClient.query_self] Login check rejected: "
+                        f"code={payload.get('code')}, msg={payload.get('msg', '')}"
+                    )
+                return payload
+            utils.logger.warning(
+                f"[XiaoHongShuClient.query_self] Login check HTTP status: {response.status_code}"
+            )
+            return None
+        return await self._recover_request(probe, "GET", f"{self._host}{uri}", {})
 
     async def pong(self) -> bool:
         """
@@ -272,7 +348,11 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             self_info: Dict = await self.query_self()
             if self_info and self_info.get("data", {}).get("result", {}).get("success"):
                 ping_flag = True
+        except (IPBlockError, PlatformAccessError):
+            raise
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(
                 f"[XiaoHongShuClient.pong] Check login state failed: {e}, and try to login again..."
             )
@@ -304,6 +384,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         page_size: int = 20,
         sort: SearchSortType = SearchSortType.GENERAL,
         note_type: SearchNoteType = SearchNoteType.ALL,
+        publish_time: Optional[str] = None,
     ) -> Dict:
         """
         Search notes by keyword
@@ -326,6 +407,10 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             "sort": sort.value,
             "note_type": note_type.value,
         }
+        if publish_time is not None:
+            if publish_time not in ("一天内", "一周内", "半年内"):
+                raise ValueError("Unsupported XHS native publication window")
+            data["filters"] = [{"type": "filter_note_time", "tags": [publish_time]}]
         return await self.post(uri, data)
 
     async def get_note_by_id(
@@ -364,6 +449,47 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             f"[XiaoHongShuClient.get_note_by_id] get note id:{note_id} empty and res:{res}"
         )
         return dict()
+
+    async def get_share_location(self, note_id: str, source: str, token: str) -> str:
+        return (await self.get_share_metadata(note_id, source, token)).get("location", "")
+
+    async def get_share_metadata(self, note_id: str, source: str, token: str) -> Dict:
+        async def original_request():
+            return await self._get_share_metadata_once(note_id, source, token)
+        return await self._recover_request(
+            original_request, "GET", f"{self._domain}/discovery/item/{note_id}", {}
+        )
+
+    async def _get_share_metadata_once(self, note_id: str, source: str, token: str) -> Dict:
+        """Read the mobile share representation using the current first-party session."""
+        if self._domain != "https://www.xiaohongshu.com" or not re.fullmatch(r"[0-9a-f]{24}", note_id):
+            return {}
+        await managed.boundary()
+        params = {k: v for k, v in (("xsec_source", source), ("xsec_token", token)) if v}
+        try:
+            response = await self.playwright_page.request.get(
+                f"{self._domain}/discovery/item/{note_id}",
+                params=params,
+                headers={"Accept": "text/html", "User-Agent": "MediaCrawler/1.0 (Android; Mobile)"},
+                max_redirects=0,
+                timeout=min(self.timeout, 12) * 1000,
+            )
+        except PlaywrightError:
+            return {}
+        try:
+            await raw_archive.capture_playwright("xhs", "GET", f"{self._domain}/discovery/item/{note_id}", response)
+            if response.status == 429:
+                await self.request_guard.limited(response.headers.get("retry-after"))
+            self._check_access_status(response.status, response.headers)
+            if response.status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
+                return {}
+            text = await response.text()
+            self.check_verification_html(text)
+            return extract_share_metadata(note_id, text)
+        except PlaywrightError:
+            return {}
+        finally:
+            await response.dispose()
 
     async def get_note_comments(
         self,
@@ -444,7 +570,10 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         """
         result = []
         comments_has_more = True
-        comments_cursor = ""
+        state = await managed.progress("comments",note_id)
+        comments_has_more = not state.get("done")
+        if managed.active() and (await managed.full("comment") or not await managed.admitted(note_id)): return []
+        comments_cursor = state.get("cursor", "")
         while comments_has_more and len(result) < max_count:
             comments_res = await self.get_note_comments(
                 note_id=note_id, xsec_token=xsec_token, cursor=comments_cursor
@@ -470,6 +599,8 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 callback=callback,
             )
             result.extend(sub_comments)
+            await managed.checkpoint("comments",note_id,cursor=comments_cursor,done=not comments_has_more)
+            if await managed.full("comment"): break
         return result
 
     async def get_comments_all_sub_comments(
@@ -511,7 +642,9 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 root_comment_id = comment.get("id")
                 sub_comment_cursor = comment.get("sub_comment_cursor")
 
-                while sub_comment_has_more:
+                state = await managed.progress("replies",root_comment_id)
+                sub_comment_cursor = state.get("cursor",sub_comment_cursor)
+                while sub_comment_has_more and not state.get("done") and not await managed.full("comment"):
                     try:
                         comments_res = await self.get_note_sub_comments(
                             note_id=note_id,
@@ -538,17 +671,24 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                             await callback(note_id, comments)
                         await asyncio.sleep(crawl_interval)
                         result.extend(comments)
+                        await managed.checkpoint("replies",root_comment_id,cursor=sub_comment_cursor,done=not sub_comment_has_more)
                     except DataFetchError as e:
+                        if managed.active():
+                            raise
                         utils.logger.warning(
                             f"[XiaoHongShuClient.get_comments_all_sub_comments] Failed to get sub-comments for note_id: {note_id}, root_comment_id: {root_comment_id}, error: {e}. Skipping this comment's sub-comments."
                         )
                         break  # Break out of the sub-comment acquisition loop of the current comment and continue processing the next comment
                     except Exception as e:
+                        if managed.active():
+                            raise
                         utils.logger.error(
                             f"[XiaoHongShuClient.get_comments_all_sub_comments] Unexpected error when getting sub-comments for note_id: {note_id}, root_comment_id: {root_comment_id}, error: {e}"
                         )
                         break
             except Exception as e:
+                if managed.active():
+                    raise
                 utils.logger.error(
                     f"[XiaoHongShuClient.get_comments_all_sub_comments] Error processing comment: {comment.get('id', 'unknown')}, error: {e}. Continuing with next comment."
                 )
@@ -633,8 +773,10 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         """
         result = []
         notes_has_more = True
-        notes_cursor = ""
-        while notes_has_more and len(result) < config.CRAWLER_MAX_NOTES_COUNT:
+        state = await managed.progress("creator")
+        notes_has_more = not state.get("done")
+        notes_cursor = state.get("cursor", "")
+        while notes_has_more and (managed.active() or len(result) < config.CRAWLER_MAX_NOTES_COUNT):
             notes_res = await self.get_notes_by_creator(
                 user_id, notes_cursor, xsec_token=xsec_token, xsec_source=xsec_source
             )
@@ -658,14 +800,17 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             )
 
             remaining = config.CRAWLER_MAX_NOTES_COUNT - len(result)
-            if remaining <= 0:
+            if not managed.active() and remaining <= 0:
                 break
 
-            notes_to_add = notes[:remaining]
+            notes_to_add = notes if managed.active() else notes[:remaining]
+            metrics = managed.begin_page()
             if callback:
                 await callback(notes_to_add)
 
+            await managed.checkpoint("creator",cursor=notes_cursor,done=not notes_has_more,metrics=metrics)
             result.extend(notes_to_add)
+            if await managed.full("content"): break
             await asyncio.sleep(crawl_interval)
 
         utils.logger.info(
@@ -686,13 +831,6 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         data = {"original_url": f"{self._domain}/discovery/item/{note_id}"}
         return await self.post(uri, data=data, return_response=True)
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_fixed(1),
-        retry=retry_if_not_exception_type(
-            (RetryError, IPBlockError, PlatformAccessError)
-        ),
-    )
     async def get_note_by_id_from_html(
         self,
         note_id: str,

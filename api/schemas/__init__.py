@@ -35,3 +35,10 @@ __all__ = [
     "CrawlerStatusResponse",
     "LogEntry",
 ]
+
+from .tasks import (
+    AccountCreateRequest, AccountResponse, AccountUpdateRequest, CapabilityField, PlatformCapability,
+    ProxyEndpointInput, ProxyEndpointResponse, ProxyPoolCreateRequest, ProxyPoolResponse, ProxyPoolUpdateRequest,
+    RecoveryPolicy, TaskActionRequest, TaskCreateRequest, TaskListResponse, TaskLogResponse, TaskResponse,
+    TaskResultResponse, TaskStatus,
+)

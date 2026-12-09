@@ -20,6 +20,19 @@ export function useCrawlerStatus() {
   })
 }
 
+export function useCrawlerQrCode(enabled: boolean) {
+  return useQuery({
+    queryKey: ['crawlerQrCodeStatus'],
+    queryFn: async () => {
+      const { data } = await crawlerApi.getQrCodeStatus()
+      return data
+    },
+    enabled,
+    refetchInterval: enabled ? 1000 : false,
+    staleTime: 0,
+  })
+}
+
 export function useStartCrawler() {
   const queryClient = useQueryClient()
   const setStatus = useCrawlerStore((state) => state.setStatus)
@@ -34,6 +47,7 @@ export function useStartCrawler() {
     onSuccess: () => {
       toast.success('Crawler started successfully')
       queryClient.invalidateQueries({ queryKey: ['crawlerStatus'] })
+      queryClient.invalidateQueries({ queryKey: ['crawlerQrCodeStatus'] })
     },
     onError: (error: Error) => {
       setStatus('idle')
@@ -55,6 +69,7 @@ export function useStopCrawler() {
       toast.success('Crawler stopped')
       setStatus('idle')
       queryClient.invalidateQueries({ queryKey: ['crawlerStatus'] })
+      queryClient.invalidateQueries({ queryKey: ['crawlerQrCodeStatus'] })
     },
     onError: (error: Error) => {
       toast.error(`Failed to stop crawler: ${error.message}`)

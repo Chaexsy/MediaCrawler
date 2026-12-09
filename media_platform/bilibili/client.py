@@ -32,6 +32,7 @@ from playwright.async_api import BrowserContext, Page
 from tools.httpx_util import make_async_client
 
 import config
+from database import raw_archive
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
@@ -83,6 +84,7 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
 
         async with make_async_client(proxy=self.proxy) as client:
             response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            await raw_archive.capture_http("bili", method, url, response)
         try:
             data: Dict = response.json()
         except json.JSONDecodeError:

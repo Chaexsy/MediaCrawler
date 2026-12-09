@@ -39,6 +39,7 @@ from database.models import WeiboNote, WeiboNoteComment
 from tools import utils, words
 from tools.async_file_writer import AsyncFileWriter
 from database.db_session import get_session
+from database import task_mapping as managed
 from var import crawler_type_var
 from database.mongodb_store_base import MongoDBStoreBase
 
@@ -108,6 +109,8 @@ class WeiboCsvStoreImplement(AbstractStore):
 class WeiboDbStoreImplement(AbstractStore):
 
     async def store_content(self, content_item: Dict):
+        if managed.active():
+            return await managed.save("wb", content_item, comment=False)
         """
         Weibo content DB storage implementation
         Args:
@@ -136,6 +139,8 @@ class WeiboDbStoreImplement(AbstractStore):
             await session.commit()
 
     async def store_comment(self, comment_item: Dict):
+        if managed.active():
+            return await managed.save("wb", comment_item, comment=True)
         """
         Weibo content DB storage implementation
         Args:

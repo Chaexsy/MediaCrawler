@@ -60,6 +60,13 @@
     "headlessMode": "HEADLESS_MODE",
     "headlessModeHint": "Run browser without GUI"
   },
+  "qrcode": {
+    "title": "QR CODE LOGIN",
+    "startHint": "Select QR Code Login and start the crawler. The QR code will appear here.",
+    "waiting": "Crawler started. Waiting for the QR code...",
+    "readyHint": "Scan now with the platform app. The QR code expires shortly.",
+    "alt": "Login QR code"
+  },
   "button": {
     "initiateScan": "INITIATE SCAN",
     "initiating": "INITIATING...",

@@ -17,10 +17,12 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 #
 # 教学版说明：为防止爬取到的用户个人信息被用于定位真人并私信骚扰，
-# 本 ORM 不再持久化任何可识别用户的字段（用户 ID、IP 归属地、头像、
+# 本 ORM 不再持久化任何可识别用户的字段（用户 ID、头像、
 # 主页链接、签名、性别等一律不落库）。原始用户 ID 在提取层经
 # tools.user_hash.anonymize_user_id 转为匿名 creator_hash 后写入，
-# 仅用于"同一创作者"的内容分组；昵称保留但经 mask_nickname 中间脱敏。
+# 仅用于"同一创作者"的内容分组。小红书笔记和评论的公开展示昵称按
+# 平台返回值保存，并保存平台公开展示的 IP 属地名称用于地区筛选。
+# 其他平台仍沿用各自的脱敏策略。
 # 创作者个人档案表（XhsCreator/DyCreator/WeiboCreator/TiebaCreator/
 # ZhihuCreator/BilibiliUpInfo/BilibiliContactInfo）已整体移除。
 
@@ -30,7 +32,14 @@ from sqlalchemy.orm import sessionmaker
 
 Base = declarative_base()
 
-class BilibiliVideo(Base):
+class _RegionColumns:
+    province = Column(String(64), index=True, comment='省级地区标记')
+    city = Column(String(64), index=True, comment='城市标记')
+    region_source = Column(String(32), comment='地区识别来源')
+    region_evidence = Column(Text, comment='地区识别依据')
+
+
+class BilibiliVideo(_RegionColumns, Base):
     __tablename__ = 'bilibili_video'
     id = Column(Integer, primary_key=True, comment='主键ID')
     video_id = Column(String(64), nullable=False, index=True, unique=True, comment='视频ID')
@@ -54,7 +63,7 @@ class BilibiliVideo(Base):
     video_cover_url = Column(Text, comment='视频封面URL')
     source_keyword = Column(Text, default='', comment='来源关键词')
 
-class BilibiliVideoComment(Base):
+class BilibiliVideoComment(_RegionColumns, Base):
     __tablename__ = 'bilibili_video_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -69,7 +78,7 @@ class BilibiliVideoComment(Base):
     parent_comment_id = Column(String(255), comment='父评论ID')
     like_count = Column(Text, default='0', comment='点赞数')
 
-class BilibiliUpDynamic(Base):
+class BilibiliUpDynamic(_RegionColumns, Base):
     __tablename__ = 'bilibili_up_dynamic'
     id = Column(Integer, primary_key=True, comment='主键ID')
     dynamic_id = Column(String(128), index=True, comment='动态ID')
@@ -84,7 +93,7 @@ class BilibiliUpDynamic(Base):
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
 
-class DouyinAweme(Base):
+class DouyinAweme(_RegionColumns, Base):
     __tablename__ = 'douyin_aweme'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -107,7 +116,7 @@ class DouyinAweme(Base):
     note_download_url = Column(Text, comment='笔记下载URL')
     source_keyword = Column(Text, default='', comment='来源关键词')
 
-class DouyinAwemeComment(Base):
+class DouyinAwemeComment(_RegionColumns, Base):
     __tablename__ = 'douyin_aweme_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -123,7 +132,7 @@ class DouyinAwemeComment(Base):
     like_count = Column(Text, default='0', comment='点赞数')
     pictures = Column(Text, default='', comment='图片')
 
-class KuaishouVideo(Base):
+class KuaishouVideo(_RegionColumns, Base):
     __tablename__ = 'kuaishou_video'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -142,7 +151,7 @@ class KuaishouVideo(Base):
     video_play_url = Column(Text, comment='视频播放URL')
     source_keyword = Column(Text, default='', comment='来源关键词')
 
-class KuaishouVideoComment(Base):
+class KuaishouVideoComment(_RegionColumns, Base):
     __tablename__ = 'kuaishou_video_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -155,7 +164,7 @@ class KuaishouVideoComment(Base):
     create_time = Column(BigInteger, comment='创建时间戳')
     sub_comment_count = Column(Text, comment='子评论数')
 
-class WeiboNote(Base):
+class WeiboNote(_RegionColumns, Base):
     __tablename__ = 'weibo_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -172,7 +181,7 @@ class WeiboNote(Base):
     note_url = Column(Text, comment='笔记URL')
     source_keyword = Column(Text, default='', comment='来源关键词')
 
-class WeiboNoteComment(Base):
+class WeiboNoteComment(_RegionColumns, Base):
     __tablename__ = 'weibo_note_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -188,11 +197,14 @@ class WeiboNoteComment(Base):
     sub_comment_count = Column(Text, comment='子评论数')
     parent_comment_id = Column(String(255), comment='父评论ID')
 
-class XhsNote(Base):
+class XhsNote(_RegionColumns, Base):
     __tablename__ = 'xhs_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
-    nickname = Column(Text, comment='用户昵称(已脱敏)')
+    nickname = Column(Text, comment='小红书公开展示昵称')
+    ip_location = Column(String(64), comment='小红书公开展示的 IP 属地名称')
+    location = Column(Text, comment='笔记发布时选择的地点')
+    app_location_label = Column(Text, nullable=True, comment='人工在小红书 App 核对的完整地点标签')
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
     note_id = Column(String(255), index=True, comment='笔记ID')
@@ -212,11 +224,12 @@ class XhsNote(Base):
     source_keyword = Column(Text, default='', comment='来源关键词')
     xsec_token = Column(Text, comment='Xsec Token')
 
-class XhsNoteComment(Base):
+class XhsNoteComment(_RegionColumns, Base):
     __tablename__ = 'xhs_note_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
-    nickname = Column(Text, comment='用户昵称(已脱敏)')
+    nickname = Column(Text, comment='小红书公开展示昵称')
+    ip_location = Column(String(64), comment='小红书评论公开展示的 IP 属地名称')
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
     comment_id = Column(String(255), index=True, comment='评论ID')
@@ -228,7 +241,7 @@ class XhsNoteComment(Base):
     parent_comment_id = Column(String(255), comment='父评论ID')
     like_count = Column(Text, comment='点赞数')
 
-class TiebaNote(Base):
+class TiebaNote(_RegionColumns, Base):
     __tablename__ = 'tieba_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     note_id = Column(String(644), index=True, comment='笔记ID')
@@ -247,7 +260,7 @@ class TiebaNote(Base):
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
     source_keyword = Column(Text, default='', comment='来源关键词')
 
-class TiebaComment(Base):
+class TiebaComment(_RegionColumns, Base):
     __tablename__ = 'tieba_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     comment_id = Column(String(255), index=True, comment='评论ID')
@@ -265,7 +278,7 @@ class TiebaComment(Base):
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
 
-class ZhihuContent(Base):
+class ZhihuContent(_RegionColumns, Base):
     __tablename__ = 'zhihu_content'
     id = Column(Integer, primary_key=True, comment='主键ID')
     content_id = Column(String(64), index=True, comment='内容ID')
@@ -285,7 +298,7 @@ class ZhihuContent(Base):
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
 
-class ZhihuComment(Base):
+class ZhihuComment(_RegionColumns, Base):
     __tablename__ = 'zhihu_comment'
     id = Column(Integer, primary_key=True, comment='主键ID')
     comment_id = Column(String(64), index=True, comment='评论ID')

@@ -29,6 +29,7 @@ import httpx
 from playwright.async_api import BrowserContext, Page
 
 import config
+from database import raw_archive
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
@@ -71,6 +72,7 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
 
         async with make_async_client(proxy=self.proxy) as client:
             response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            await raw_archive.capture_http("ks", method, url, response)
         data: Dict = response.json()
         if data.get("errors"):
             raise DataFetchError(data.get("errors", "unkonw error"))
@@ -109,6 +111,7 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
                 timeout=self.timeout,
                 headers=self.headers,
             )
+        await raw_archive.capture_http("ks", "POST", f"{self._rest_host}{uri}", response)
         result: Dict = response.json()
         if result.get("result") != 1:
             raise DataFetchError(f"REST API V2 error: {result}")
@@ -144,6 +147,7 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
                     timeout=self.timeout,
                     headers=self.headers,
                 )
+            await raw_archive.capture_http("ks", "POST", f"{self._rest_host}{uri}", response)
             result: Dict = response.json()
             if result.get("result") == 1:
                 return result
@@ -252,6 +256,7 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
                     f"[KuaiShouClient.resolve_short_url] Resolving short URL: {short_url}"
                 )
                 response = await client.get(short_url, timeout=10, headers=self.headers)
+                await raw_archive.capture_http("ks", "GET", short_url, response)
 
                 # 短链通常返回 302
                 if response.status_code in (301, 302, 303, 307, 308):

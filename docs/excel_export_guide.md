@@ -74,12 +74,12 @@ Contains post/video information:
 - `note_id`: Unique post identifier
 - `title`: Post title
 - `desc`: Post description
-- `user_id`: Author user ID
-- `nickname`: Author nickname
+- `nickname`: Publicly displayed author nickname
 - `liked_count`: Number of likes
 - `comment_count`: Number of comments
 - `share_count`: Number of shares
-- `ip_location`: IP location
+- `location` contains the selected place returned by the public note or mobile share page.
+- `app_location_label` contains the full place label when a person has verified it in the app.
 - `image_list`: Comma-separated image URLs
 - `tag_list`: Comma-separated tags
 - `note_url`: Direct link to post
@@ -90,11 +90,9 @@ Contains comment information:
 - `comment_id`: Unique comment identifier
 - `note_id`: Associated post ID
 - `content`: Comment text
-- `user_id`: Commenter user ID
-- `nickname`: Commenter nickname
+- `nickname`: Publicly displayed commenter nickname
 - `like_count`: Comment likes
 - `create_time`: Comment timestamp
-- `ip_location`: Commenter location
 - `sub_comment_count`: Number of replies
 - And more...
 

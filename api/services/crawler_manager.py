@@ -17,10 +17,10 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 import asyncio
-import subprocess
-import signal
 import os
-from typing import Optional, List
+import signal
+import subprocess
+from typing import Callable, Optional, List
 from datetime import datetime
 from pathlib import Path
 
@@ -30,19 +30,26 @@ from ..schemas import CrawlerStartRequest, LogEntry
 class CrawlerManager:
     """Crawler process manager"""
 
-    def __init__(self):
+    def __init__(self, task_id: Optional[str] = None, shard_id: Optional[str] = None,
+                 log_callback: Optional[Callable[[LogEntry], None]] = None,
+                 qr_code_path: Optional[Path] = None):
         self._lock = asyncio.Lock()
-        self.process: Optional[subprocess.Popen] = None
+        self.process: Optional[subprocess.Popen[str]] = None
         self.status = "idle"
         self.started_at: Optional[datetime] = None
         self.current_config: Optional[CrawlerStartRequest] = None
+        self.error_message: Optional[str] = None
         self._log_id = 0
         self._logs: List[LogEntry] = []
-        self._read_task: Optional[asyncio.Task] = None
+        self._read_task: Optional[asyncio.Task[None]] = None
         # Project root directory
         self._project_root = Path(__file__).parent.parent.parent
         # Log queue - for pushing to WebSocket
         self._log_queue: Optional[asyncio.Queue] = None
+        self.task_id = task_id
+        self.shard_id = shard_id
+        self._log_callback = log_callback
+        self._qr_code_path_override = qr_code_path
 
     @property
     def logs(self) -> List[LogEntry]:
@@ -54,8 +61,51 @@ class CrawlerManager:
             self._log_queue = asyncio.Queue()
         return self._log_queue
 
-    def _create_log_entry(self, message: str, level: str = "info") -> LogEntry:
-        """Create log entry"""
+    def is_running(self) -> bool:
+        """Return whether the crawler subprocess is still running."""
+        return bool(self.process and self.process.poll() is None)
+
+    def get_qr_code_path(self) -> Optional[Path]:
+        """Return the configured QR code path, if QR persistence is enabled."""
+        configured_path = str(self._qr_code_path_override) if self._qr_code_path_override else os.getenv("MEDIACRAWLER_QR_CODE_PATH")
+        if not configured_path:
+            return None
+
+        path = Path(configured_path)
+        if not path.is_absolute():
+            path = self._project_root / path
+        return path
+
+    def clear_qr_code(self) -> None:
+        """Remove a QR code from the previous or completed crawler task."""
+        path = self.get_qr_code_path()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            # A stale or inaccessible QR file must not prevent a new task from starting.
+            pass
+
+    def get_qr_code_info(self) -> dict:
+        """Return QR code availability and a cache-busting file version."""
+        path = self.get_qr_code_path()
+        if not self.is_running() or path is None:
+            return {"ready": False, "updated_at": None}
+
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return {"ready": False, "updated_at": None}
+        except OSError:
+            return {"ready": False, "updated_at": None}
+
+        if not path.is_file() or stat.st_size == 0:
+            return {"ready": False, "updated_at": None}
+        return {"ready": True, "updated_at": stat.st_mtime_ns // 1_000_000}
+
+    def _log(self, message: str, level: str = "info") -> None:
+        """Record a log entry and queue it for WebSocket clients."""
         self._log_id += 1
         entry = LogEntry(
             id=self._log_id,
@@ -67,14 +117,16 @@ class CrawlerManager:
         # Keep last 500 logs
         if len(self._logs) > 500:
             self._logs = self._logs[-500:]
-        return entry
-
-    async def _push_log(self, entry: LogEntry):
-        """Push log to queue"""
         if self._log_queue is not None:
             try:
                 self._log_queue.put_nowait(entry)
             except asyncio.QueueFull:
+                pass
+        if self._log_callback is not None:
+            try:
+                self._log_callback(entry)
+            except Exception:
+                # A persistence/logging sink must never stop the crawler process.
                 pass
 
     def _parse_log_level(self, line: str) -> str:
@@ -93,11 +145,15 @@ class CrawlerManager:
     async def start(self, config: CrawlerStartRequest) -> bool:
         """Start crawler process"""
         async with self._lock:
-            if self.process and self.process.poll() is None:
+            if self.is_running():
                 return False
+
+            self.process = None
+            self.clear_qr_code()
 
             # Clear old logs
             self._logs = []
+            self.error_message = None
             self._log_id = 0
 
             # Clear pending queue (don't replace object to avoid WebSocket broadcast coroutine holding old queue reference)
@@ -113,93 +169,116 @@ class CrawlerManager:
             # Build command line arguments
             cmd = self._build_command(config)
 
-            # Log start information
-            entry = self._create_log_entry(f"Starting crawler: {' '.join(cmd)}", "info")
-            await self._push_log(entry)
+            self._log("Starting crawler subprocess")
 
             try:
                 # Start subprocess
-                self.process = subprocess.Popen(
+                process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
-                    encoding='utf-8',
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
+                    start_new_session=os.name == "posix",
                     cwd=str(self._project_root),
-                    env={**os.environ, "PYTHONUNBUFFERED": "1"}
+                    env={
+                        **os.environ,
+                        "PYTHONUNBUFFERED": "1",
+                        "PYTHONIOENCODING": "utf-8",
+                        **({"MEDIACRAWLER_TASK_ID": self.task_id} if self.task_id else {}),
+                        **({"MEDIACRAWLER_TASK_SHARD_ID": self.shard_id} if self.shard_id else {}),
+                        **({"MEDIACRAWLER_QR_CODE_PATH": str(self.get_qr_code_path())} if self.get_qr_code_path() else {}),
+                    },
                 )
 
+                self.process = process
                 self.status = "running"
                 self.started_at = datetime.now()
                 self.current_config = config
 
-                entry = self._create_log_entry(
+                self._log(
                     f"Crawler started on platform: {config.platform.value}, type: {config.crawler_type.value}",
-                    "success"
+                    "success",
                 )
-                await self._push_log(entry)
-
-                # Start log reading task
-                self._read_task = asyncio.create_task(self._read_output())
+                self._read_task = asyncio.create_task(self._read_output(process))
 
                 return True
             except Exception as e:
                 self.status = "error"
-                entry = self._create_log_entry(f"Failed to start crawler: {str(e)}", "error")
-                await self._push_log(entry)
+                self.error_message = str(e)
+                self._log(f"Failed to start crawler: {e}", "error")
                 return False
 
     async def stop(self) -> bool:
-        """Stop crawler process"""
+        """Stop the current crawler, or succeed if it has already exited."""
         async with self._lock:
-            if not self.process or self.process.poll() is not None:
-                return False
+            process = self.process
+            if process is None or process.poll() is not None:
+                self._refresh_exit_status()
+                self.clear_qr_code()
+                return True
 
             self.status = "stopping"
-            entry = self._create_log_entry("Sending SIGTERM to crawler process...", "warning")
-            await self._push_log(entry)
-
+            self._log("Sending SIGTERM to crawler process...", "warning")
             try:
-                self.process.send_signal(signal.SIGTERM)
-
-                # Wait for graceful exit (up to 15 seconds)
-                for _ in range(30):
-                    if self.process.poll() is not None:
-                        break
-                    await asyncio.sleep(0.5)
-
-                # If still not exited, force kill
-                if self.process.poll() is None:
-                    entry = self._create_log_entry("Process not responding, sending SIGKILL...", "warning")
-                    await self._push_log(entry)
-                    self.process.kill()
-
-                entry = self._create_log_entry("Crawler process terminated", "info")
-                await self._push_log(entry)
-
-            except Exception as e:
-                entry = self._create_log_entry(f"Error stopping crawler: {str(e)}", "error")
-                await self._push_log(entry)
+                process.terminate()
+                try:
+                    await asyncio.to_thread(process.wait, timeout=15)
+                except subprocess.TimeoutExpired:
+                    self._log("Process not responding, sending SIGKILL...", "warning")
+                    if os.name == "posix":
+                        # uv may still have a Python child after the wrapper is killed.
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                    await asyncio.to_thread(process.wait, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if process.poll() is None:
+                    self.status = "running"
+                    self.error_message = f"Error stopping crawler: {exc}"
+                    self._log(self.error_message, "error")
+                    return False
+            except asyncio.CancelledError:
+                self.status = "running"
+                self._refresh_exit_status()
+                raise
 
             self.status = "idle"
             self.current_config = None
-
-            # Cancel log reading task
-            if self._read_task:
-                self._read_task.cancel()
-                self._read_task = None
-
+            self.error_message = None
+            self.clear_qr_code()
+            self._log("Crawler process terminated")
             return True
+
+    def _refresh_exit_status(self) -> None:
+        """Resolve a finished process independently of its log reader."""
+        if self.status != "running" or self.process is None:
+            return
+        exit_code = self.process.poll()
+        if exit_code is None:
+            return
+
+        self.clear_qr_code()
+        if exit_code == 0:
+            self.status = "idle"
+            self.error_message = None
+            self._log("Crawler completed successfully", "success")
+        else:
+            self.status = "error"
+            self.error_message = f"Crawler exited with code: {exit_code}"
+            self._log(self.error_message, "error")
 
     def get_status(self) -> dict:
         """Get current status"""
+        self._refresh_exit_status()
         return {
             "status": self.status,
             "platform": self.current_config.platform.value if self.current_config else None,
             "crawler_type": self.current_config.crawler_type.value if self.current_config else None,
             "started_at": self.started_at.isoformat() if self.started_at else None,
-            "error_message": None
+            "error_message": self.error_message
         }
 
     def _build_command(self, config: CrawlerStartRequest) -> list:
@@ -239,50 +318,26 @@ class CrawlerManager:
 
         return cmd
 
-    async def _read_output(self):
-        """Asynchronously read process output"""
-        loop = asyncio.get_event_loop()
-
+    async def _read_output(self, process: subprocess.Popen[str]) -> None:
+        """Read logs from this process until EOF, including its final lines."""
+        stream = process.stdout
+        assert stream is not None
         try:
-            while self.process and self.process.poll() is None:
-                # Read a line in thread pool
-                line = await loop.run_in_executor(
-                    None, self.process.stdout.readline
-                )
+            while line := await asyncio.to_thread(stream.readline):
+                if process is not self.process:
+                    return
+                line = line.strip()
                 if line:
-                    line = line.strip()
-                    if line:
-                        level = self._parse_log_level(line)
-                        entry = self._create_log_entry(line, level)
-                        await self._push_log(entry)
+                    self._log(line, self._parse_log_level(line))
+        except (OSError, ValueError) as exc:
+            if process is self.process:
+                self._log(f"Error reading output: {exc}", "error")
+        finally:
+            await asyncio.to_thread(stream.close)
 
-            # Read remaining output
-            if self.process and self.process.stdout:
-                remaining = await loop.run_in_executor(
-                    None, self.process.stdout.read
-                )
-                if remaining:
-                    for line in remaining.strip().split('\n'):
-                        if line.strip():
-                            level = self._parse_log_level(line)
-                            entry = self._create_log_entry(line.strip(), level)
-                            await self._push_log(entry)
-
-            # Process ended
-            if self.status == "running":
-                exit_code = self.process.returncode if self.process else -1
-                if exit_code == 0:
-                    entry = self._create_log_entry("Crawler completed successfully", "success")
-                else:
-                    entry = self._create_log_entry(f"Crawler exited with code: {exit_code}", "warning")
-                await self._push_log(entry)
-                self.status = "idle"
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            entry = self._create_log_entry(f"Error reading output: {str(e)}", "error")
-            await self._push_log(entry)
+        await asyncio.to_thread(process.wait)
+        if process is self.process:
+            self._refresh_exit_status()
 
 
 # Global singleton

@@ -180,88 +180,22 @@ class DouYinLogin(AbstractLogin):
         except PlaywrightTimeoutError:  # No slider verification, return directly
             return
 
-        gap_selector = 'xpath=//*[@id="captcha_container"]/div/div[2]/img[2]'
-        max_slider_try_times = 20
-        slider_verify_success = False
-        while not slider_verify_success:
-            if max_slider_try_times <= 0:
-                utils.logger.error("[DouYinLogin.check_page_display_slider] slider verify failed ...")
-                sys.exit()
-            try:
-                await self.move_slider(back_selector, gap_selector, move_step, slider_level)
-                await asyncio.sleep(1)
-
-                # If the slider is too slow or verification failed, it will prompt "The operation is too slow", click the refresh button here
-                page_content = await self.context_page.content()
-                if "操作过慢" in page_content or "提示重新操作" in page_content:
-                    utils.logger.info("[DouYinLogin.check_page_display_slider] slider verify failed, retry ...")
-                    await self.context_page.click(selector="//a[contains(@class, 'secsdk_captcha_refresh')]")
-                    continue
-
-                # After successful sliding, wait for the slider to disappear
-                await self.context_page.wait_for_selector(selector=back_selector, state="hidden", timeout=1000)
-                # If the slider disappears, it means the verification is successful, break the loop. If not, it means the verification failed, the above line will throw an exception and be caught to continue the loop
-                utils.logger.info("[DouYinLogin.check_page_display_slider] slider verify success ...")
-                slider_verify_success = True
-            except Exception as e:
-                utils.logger.error(f"[DouYinLogin.check_page_display_slider] slider verify failed, error: {e}")
-                await asyncio.sleep(1)
-                max_slider_try_times -= 1
-                utils.logger.info(f"[DouYinLogin.check_page_display_slider] remaining slider try times: {max_slider_try_times}")
-                continue
-
-    async def move_slider(self, back_selector: str, gap_selector: str, move_step: int = 10, slider_level="easy"):
-        """
-        Move the slider to the right to complete the verification
-        :param back_selector: Selector for the slider verification background image
-        :param gap_selector:  Selector for the slider verification slider
-        :param move_step: Controls the ratio of single movement speed, default is 1, meaning the distance moves in 0.1 seconds no matter how far, larger value means slower
-        :param slider_level: Slider difficulty easy hard, corresponding to the slider for mobile verification code and the slider in the middle of verification code
-        :return:
-        """
-
-        # get slider background image
-        slider_back_elements = await self.context_page.wait_for_selector(
-            selector=back_selector,
-            timeout=1000 * 10,  # wait 10 seconds
-        )
-        slide_back = str(await slider_back_elements.get_property("src")) # type: ignore
-
-        # get slider gap image
-        gap_elements = await self.context_page.wait_for_selector(
-            selector=gap_selector,
-            timeout=1000 * 10,  # wait 10 seconds
-        )
-        gap_src = str(await gap_elements.get_property("src")) # type: ignore
-
-        # Identify slider position
-        slide_app = utils.Slide(gap=gap_src, bg=slide_back)
-        distance = slide_app.discern()
-
-        # Get movement trajectory
-        tracks = utils.get_tracks(distance, slider_level)
-        new_1 = tracks[-1] - (sum(tracks) - distance)
-        tracks.pop()
-        tracks.append(new_1)
-
-        # Drag slider to specified position according to trajectory
-        element = await self.context_page.query_selector(gap_selector)
-        bounding_box = await element.bounding_box() # type: ignore
-
-        await self.context_page.mouse.move(bounding_box["x"] + bounding_box["width"] / 2, # type: ignore
-                                           bounding_box["y"] + bounding_box["height"] / 2) # type: ignore
-        # Get x coordinate center position
-        x = bounding_box["x"] + bounding_box["width"] / 2 # type: ignore
-        # Simulate sliding operation
-        await element.hover() # type: ignore
-        await self.context_page.mouse.down()
-
-        for track in tracks:
-            # Loop mouse movement according to trajectory
-            # steps controls the ratio of single movement speed, default is 1, meaning the distance moves in 0.1 seconds no matter how far, larger value means slower
-            await self.context_page.mouse.move(x + track, 0, steps=move_step)
-            x += track
-        await self.context_page.mouse.up()
+        from database import task_mapping as managed
+        if managed.active():
+            from tools.request_guard import RequestGuard, human_review
+            from api.services.browser_verification import BrowserVerification
+            guard = RequestGuard()
+            event_id = await guard.record("verification", "登录页面要求人工验证", retain_session=True)
+            async def check():
+                return not await self.context_page.locator(back_selector).is_visible()
+            await BrowserVerification(self.context_page, check).run(None)
+            from api.services.account_risk import resolve
+            from api.services.task_store import get_task_repository
+            async with managed.ownership() as (_, _, shard):
+                account_id = shard.account_id
+            await resolve(get_task_repository(), account_id, "用户完成登录页验证", event_id=event_id)
+        else:
+            await self.context_page.locator(back_selector).wait_for(state="hidden", timeout=600000)
 
     async def login_by_cookies(self):
         utils.logger.info("[DouYinLogin.login_by_cookies] Begin login douyin by cookie ...")

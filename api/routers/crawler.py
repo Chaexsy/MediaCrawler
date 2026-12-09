@@ -17,47 +17,54 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 from fastapi import APIRouter, HTTPException
-
+from fastapi.responses import FileResponse
 from ..schemas import CrawlerStartRequest, CrawlerStatusResponse
-from ..services import crawler_manager
+from ..services.legacy import legacy as crawler_manager
 
 router = APIRouter(prefix="/crawler", tags=["crawler"])
 
 
 @router.post("/start")
 async def start_crawler(request: CrawlerStartRequest):
-    """Start crawler task"""
-    success = await crawler_manager.start(request)
-    if not success:
-        # Handle concurrent/duplicate requests: if process is already running, return 400 instead of 500
-        if crawler_manager.process and crawler_manager.process.poll() is None:
-            raise HTTPException(status_code=400, detail="Crawler is already running")
-        raise HTTPException(status_code=500, detail="Failed to start crawler")
-
+    try:
+        await crawler_manager.start(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     return {"status": "ok", "message": "Crawler started successfully"}
 
 
 @router.post("/stop")
 async def stop_crawler():
-    """Stop crawler task"""
-    success = await crawler_manager.stop()
-    if not success:
-        # Handle concurrent/duplicate requests: if process already exited/doesn't exist, return 400 instead of 500
-        if not crawler_manager.process or crawler_manager.process.poll() is not None:
-            raise HTTPException(status_code=400, detail="No crawler is running")
-        raise HTTPException(status_code=500, detail="Failed to stop crawler")
-
+    await crawler_manager.stop()
     return {"status": "ok", "message": "Crawler stopped successfully"}
 
 
 @router.get("/status", response_model=CrawlerStatusResponse)
 async def get_crawler_status():
-    """Get crawler status"""
-    return crawler_manager.get_status()
+    return await crawler_manager.status()
 
 
 @router.get("/logs")
 async def get_logs(limit: int = 100):
-    """Get recent logs"""
-    logs = crawler_manager.logs[-limit:] if limit > 0 else crawler_manager.logs
-    return {"logs": [log.model_dump() for log in logs]}
+    return {"logs": await crawler_manager.logs(limit)}
+
+
+@router.get("/qrcode/status")
+async def get_qrcode_status():
+    path = await crawler_manager.qr()
+    try:
+        return (
+            {"ready": True, "updated_at": path.stat().st_mtime_ns // 1000000}
+            if path
+            else {"ready": False, "updated_at": None}
+        )
+    except FileNotFoundError:
+        return {"ready": False, "updated_at": None}
+
+
+@router.get("/qrcode")
+async def get_qrcode():
+    path = await crawler_manager.qr()
+    if not path:
+        raise HTTPException(404, "Login QR code is not ready")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})

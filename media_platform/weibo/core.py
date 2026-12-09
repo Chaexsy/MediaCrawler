@@ -37,6 +37,7 @@ from playwright.async_api import (
 )
 
 import config
+from database import task_mapping as managed
 from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
@@ -63,8 +64,8 @@ class WeiboCrawler(AbstractCrawler):
         self.index_url = "https://www.weibo.com"
         self.mobile_index_url = "https://m.weibo.cn"
         self.cookie_urls = [self.mobile_index_url]
-        self.user_agent = utils.get_user_agent()
-        self.mobile_user_agent = utils.get_mobile_user_agent()
+        self.user_agent = None
+        self.mobile_user_agent = None
         self.cdp_manager = None
         self.ip_proxy_pool = None  # Proxy IP pool for automatic proxy refresh
         self._media_downloader: Optional[MediaDownloader] = None
@@ -77,26 +78,10 @@ class WeiboCrawler(AbstractCrawler):
             playwright_proxy_format, httpx_proxy_format = utils.format_proxy_info(ip_proxy_info)
 
         async with async_playwright() as playwright:
-            # Select launch mode based on configuration
-            if config.ENABLE_CDP_MODE:
-                utils.logger.info("[WeiboCrawler] Launching browser with CDP mode")
-                self.browser_context = await self.launch_browser_with_cdp(
-                    playwright,
-                    playwright_proxy_format,
-                    self.mobile_user_agent,
-                    headless=config.CDP_HEADLESS,
-                )
-            else:
-                utils.logger.info("[WeiboCrawler] Launching browser with standard mode")
-                # Launch a browser context.
-                chromium = playwright.chromium
-                self.browser_context = await self.launch_browser(chromium, None, self.mobile_user_agent, headless=config.HEADLESS)
-
-                # stealth.min.js is a js script to prevent the website from detecting the crawler.
-                await self.browser_context.add_init_script(path="libs/stealth.min.js")
-
+            self.browser_context = await self.launch_browser(playwright.chromium, playwright_proxy_format, None, headless=False)
 
             self.context_page = await self.browser_context.new_page()
+            self.user_agent = await self.context_page.evaluate("() => navigator.userAgent")
             await self.context_page.goto(self.index_url)
             await asyncio.sleep(2)
 
@@ -104,6 +89,7 @@ class WeiboCrawler(AbstractCrawler):
             # Create a client to interact with the xiaohongshu website.
             self.wb_client = await self.create_weibo_client(httpx_proxy_format)
             if not await self.wb_client.pong():
+                await managed.login_state(False)
                 login_obj = WeiboLogin(
                     login_type=config.LOGIN_TYPE,
                     login_phone="",  # your phone number
@@ -122,6 +108,11 @@ class WeiboCrawler(AbstractCrawler):
                     browser_context=self.browser_context,
                     urls=self.cookie_urls,
                 )
+
+                if managed.active() and not await self.wb_client.pong():
+                    raise managed.BoundaryExit('awaiting_login')
+            if await managed.login_state(True):
+                return
 
             crawler_type_var.set(config.CRAWLER_TYPE)
             if config.CRAWLER_TYPE == "search":
@@ -144,7 +135,7 @@ class WeiboCrawler(AbstractCrawler):
         """
         utils.logger.info("[WeiboCrawler.search] Begin search weibo keywords")
         weibo_limit_count = 10  # weibo limit page fixed value
-        if config.CRAWLER_MAX_NOTES_COUNT < weibo_limit_count:
+        if not managed.active() and config.CRAWLER_MAX_NOTES_COUNT < weibo_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = weibo_limit_count
         start_page = config.START_PAGE
 
@@ -164,8 +155,8 @@ class WeiboCrawler(AbstractCrawler):
         for keyword in config.KEYWORDS.split(","):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[WeiboCrawler.search] Current search keyword: {keyword}")
-            page = 1
-            while (page - start_page + 1) * weibo_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
+            page = start_page if managed.active() else 1
+            while managed.active() or (page - start_page + 1) * weibo_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[WeiboCrawler.search] Skip page: {page}")
                     page += 1
@@ -174,7 +165,10 @@ class WeiboCrawler(AbstractCrawler):
                 search_res = await self.wb_client.get_note_by_keyword(keyword=keyword, page=page, search_type=search_type)
                 note_id_list: List[str] = []
                 note_list = filter_search_result_card(search_res.get("cards"))
+                if managed.active() and not note_list:
+                    break
                 # If full text fetching is enabled, batch get full text of posts
+                metrics = managed.begin_page()
                 note_list = await self.batch_get_notes_full_text(note_list)
                 for note_item in note_list:
                     if note_item:
@@ -183,6 +177,10 @@ class WeiboCrawler(AbstractCrawler):
                             note_id_list.append(mblog.get("id"))
                             await weibo_store.update_weibo_note(note_item)
                             await self.download_media(mblog)
+                        else:
+                            managed.count_page("unavailable")
+                    else:
+                        managed.count_page("unavailable")
 
                 page += 1
 
@@ -191,6 +189,9 @@ class WeiboCrawler(AbstractCrawler):
                 utils.logger.info(f"[WeiboCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
 
                 await self.batch_get_notes_comments(note_id_list)
+                await managed.checkpoint("search",page=page,completed_page=page-1,metrics=metrics)
+                if await managed.full("content"):
+                    break
 
     async def get_specified_notes(self):
         """
@@ -225,6 +226,8 @@ class WeiboCrawler(AbstractCrawler):
 
                 return result
             except DataFetchError as ex:
+                if managed.active():
+                    raise
                 utils.logger.error(f"[WeiboCrawler.get_note_info_task] Get note detail error: {ex}")
                 return None
             except KeyError as ex:
@@ -271,8 +274,12 @@ class WeiboCrawler(AbstractCrawler):
                     max_count=config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES,
                 )
             except DataFetchError as ex:
+                if managed.active():
+                    raise
                 utils.logger.error(f"[WeiboCrawler.get_note_comments] get note_id: {note_id} comment error: {ex}")
             except Exception as e:
+                if managed.active():
+                    raise
                 utils.logger.error(f"[WeiboCrawler.get_note_comments] may be been blocked, err:{e}")
 
     async def download_media(self, mblog: Dict) -> None:
@@ -282,11 +289,15 @@ class WeiboCrawler(AbstractCrawler):
         """
         if not config.ENABLE_GET_MEDIA:
             return
+        if managed.active() and not await managed.admitted(mblog.get("id")):
+            return
         try:
             items = weibo_media.build_media_items(mblog)
             if items:
                 await self._get_media_downloader().download_all(items)
         except Exception as exc:
+            if managed.active():
+                raise
             # 媒体下载是旁路能力，解析异常/网络异常都不能中断爬取主流程
             utils.logger.error(f"[WeiboCrawler.download_media] 媒体下载异常: {exc}")
 
@@ -342,6 +353,9 @@ class WeiboCrawler(AbstractCrawler):
                         if mblog:
                             await self.download_media(mblog)
 
+                    if managed.active():
+                        await self.batch_get_notes_comments([n['mblog']['id'] for n in updated_note_list if n.get('mblog')])
+
                 # Get all note information of the creator
                 all_notes_list = await self.wb_client.get_all_notes_by_creator_id(
                     creator_id=user_id,
@@ -351,7 +365,8 @@ class WeiboCrawler(AbstractCrawler):
                 )
 
                 note_ids = [note_item.get("mblog", {}).get("id") for note_item in all_notes_list if note_item.get("mblog", {}).get("id")]
-                await self.batch_get_notes_comments(note_ids)
+                if not managed.active():
+                    await self.batch_get_notes_comments(note_ids)
 
             else:
                 utils.logger.error(f"[WeiboCrawler.get_creators_and_notes] get creator info error, creator_id:{user_id}")
@@ -366,7 +381,7 @@ class WeiboCrawler(AbstractCrawler):
         weibo_client_obj = WeiboClient(
             proxy=httpx_proxy,
             headers={
-                "User-Agent": utils.get_mobile_user_agent(),
+                "User-Agent": await self.context_page.evaluate("() => navigator.userAgent"),
                 "Cookie": cookie_str,
                 "Origin": "https://m.weibo.cn",
                 "Referer": "https://m.weibo.cn",
@@ -378,120 +393,12 @@ class WeiboCrawler(AbstractCrawler):
         )
         return weibo_client_obj
 
-    async def launch_browser(
-        self,
-        chromium: BrowserType,
-        playwright_proxy: Optional[Dict],
-        user_agent: Optional[str],
-        headless: bool = True,
-    ) -> BrowserContext:
-        """Launch browser and create browser context"""
-        utils.logger.info("[WeiboCrawler.launch_browser] Begin create browser context ...")
-        if config.SAVE_LOGIN_STATE:
-            user_data_dir = os.path.join(os.getcwd(), "browser_data", config.USER_DATA_DIR % config.PLATFORM)  # type: ignore
-            browser_context = await chromium.launch_persistent_context(
-                user_data_dir=user_data_dir,
-                accept_downloads=True,
-                headless=headless,
-                proxy=playwright_proxy,  # type: ignore
-                viewport={
-                    "width": 1920,
-                    "height": 1080
-                },
-                user_agent=user_agent,
-                channel="chrome",  # Use system's Chrome stable version
-            )
-            return browser_context
-        else:
-            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="chrome")  # type: ignore
-            browser_context = await browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=user_agent)
-            return browser_context
+    async def launch_browser(self, chromium, playwright_proxy, user_agent=None, headless=False):
+        from tools.browser_environment import launch_browser
+        return await launch_browser(chromium, playwright_proxy)
 
-    async def launch_browser_with_cdp(
-        self,
-        playwright: Playwright,
-        playwright_proxy: Optional[Dict],
-        user_agent: Optional[str],
-        headless: bool = True,
-    ) -> BrowserContext:
-        """
-        Launch browser with CDP mode
-        """
-        try:
-            self.cdp_manager = CDPBrowserManager()
-            browser_context = await self.cdp_manager.launch_and_connect(
-                playwright=playwright,
-                playwright_proxy=playwright_proxy,
-                user_agent=user_agent,
-                headless=headless,
-            )
-
-            # Display browser information
-            browser_info = await self.cdp_manager.get_browser_info()
-            utils.logger.info(f"[WeiboCrawler] CDP browser info: {browser_info}")
-
-            return browser_context
-
-        except Exception as e:
-            utils.logger.error(f"[WeiboCrawler] CDP mode startup failed, falling back to standard mode: {e}")
-            # Fallback to standard mode
-            chromium = playwright.chromium
-            return await self.launch_browser(chromium, playwright_proxy, user_agent, headless)
-
-    async def get_note_full_text(self, note_item: Dict) -> Dict:
-        """
-        Get full text content of a post
-        If the post content is truncated (isLongText=True), request the detail API to get complete content
-        :param note_item: Post data, contains mblog field
-        :return: Updated post data
-        """
-        if not config.ENABLE_WEIBO_FULL_TEXT:
-            return note_item
-
-        mblog = note_item.get("mblog", {})
-        if not mblog:
-            return note_item
-
-        # Check if it's a long text
-        is_long_text = mblog.get("isLongText", False)
-        if not is_long_text:
-            return note_item
-
-        note_id = mblog.get("id")
-        if not note_id:
-            return note_item
-
-        try:
-            utils.logger.info(f"[WeiboCrawler.get_note_full_text] Fetching full text for note: {note_id}")
-            full_note = await self.wb_client.get_note_info_by_id(note_id)
-            if full_note and full_note.get("mblog"):
-                # Replace original content with complete content
-                note_item["mblog"] = full_note["mblog"]
-                utils.logger.info(f"[WeiboCrawler.get_note_full_text] Successfully fetched full text for note: {note_id}")
-
-            # Sleep after request to avoid rate limiting
-            await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
-        except DataFetchError as ex:
-            utils.logger.error(f"[WeiboCrawler.get_note_full_text] Failed to fetch full text for note {note_id}: {ex}")
-        except Exception as ex:
-            utils.logger.error(f"[WeiboCrawler.get_note_full_text] Unexpected error for note {note_id}: {ex}")
-
-        return note_item
-
-    async def batch_get_notes_full_text(self, note_list: List[Dict]) -> List[Dict]:
-        """
-        Batch get full text content of posts
-        :param note_list: List of posts
-        :return: Updated list of posts
-        """
-        if not config.ENABLE_WEIBO_FULL_TEXT:
-            return note_list
-
-        result = []
-        for note_item in note_list:
-            updated_note = await self.get_note_full_text(note_item)
-            result.append(updated_note)
-        return result
+    async def launch_browser_with_cdp(self, playwright, playwright_proxy, user_agent=None, headless=False):
+        return await self.launch_browser(playwright.chromium, playwright_proxy)
 
     async def close(self):
         """Close browser context"""

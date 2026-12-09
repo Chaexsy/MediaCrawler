@@ -25,6 +25,7 @@ from typing import List
 
 import config
 from media_platform.douyin.media import extract_cover_url, extract_image_urls, extract_video_urls
+from config.regions import note_region
 from var import source_keyword_var
 from tools.user_hash import anonymize_user_id, mask_nickname
 
@@ -116,6 +117,7 @@ async def update_douyin_aweme(aweme_item: Dict):
         "source_keyword": source_keyword_var.get(),
     }
     utils.logger.info(f"[store.douyin.update_douyin_aweme] douyin aweme id:{aweme_id}, title:{save_content_item.get('title')}")
+    save_content_item.update(note_region({**aweme_item, **save_content_item}))
     await DouyinStoreFactory.create_store().store_content(content_item=save_content_item)
 
 
@@ -149,6 +151,7 @@ async def update_dy_aweme_comment(aweme_id: str, comment_item: Dict):
     }
     utils.logger.info(f"[store.douyin.update_dy_aweme_comment] douyin aweme comment: {comment_id}, content: {save_comment_item.get('content')}")
 
+    save_comment_item.update(note_region(save_comment_item))
     await DouyinStoreFactory.create_store().store_comment(comment_item=save_comment_item)
 
 

@@ -31,6 +31,11 @@ export interface CrawlerStatus {
   error_message: string | null
 }
 
+export interface CrawlerQrCodeStatus {
+  ready: boolean
+  updated_at: number | null
+}
+
 export interface LogEntry {
   id: number
   timestamp: string
@@ -69,14 +74,22 @@ export const crawlerApi = {
   start: (config: CrawlerConfig) => api.post('/crawler/start', config),
   stop: () => api.post('/crawler/stop'),
   getStatus: () => api.get<CrawlerStatus>('/crawler/status'),
-  getLogs: (limit = 100) => api.get<{ logs: LogEntry[] }>('/crawler/logs', { params: { limit } }),
+  getLogs: (limit = 100) =>
+    api.get<{ logs: LogEntry[] }>('/crawler/logs', { params: { limit } }),
+  getQrCodeStatus: () => api.get<CrawlerQrCodeStatus>('/crawler/qrcode/status'),
+  getQrCodeUrl: (updatedAt: number) =>
+    '/api/crawler/qrcode?updated_at=' + updatedAt,
 }
 
 export const dataApi = {
   getFiles: (platform?: string, fileType?: string) =>
-    api.get<{ files: DataFile[] }>('/data/files', { params: { platform, file_type: fileType } }),
+    api.get<{ files: DataFile[] }>('/data/files', {
+      params: { platform, file_type: fileType },
+    }),
   getFileContent: (path: string, limit = 100) =>
-    api.get<FilePreviewResponse>('/data/files/' + path, { params: { preview: true, limit } }),
+    api.get<FilePreviewResponse>('/data/files/' + path, {
+      params: { preview: true, limit },
+    }),
   getStats: () => api.get('/data/stats'),
   getDownloadUrl: (path: string) => `/api/data/download/${path}`,
 }
@@ -103,3 +116,251 @@ export const envApi = {
 }
 
 export default api
+export interface TaskRecord {
+  risk_blocked: boolean
+  risk_events: { event_id: string; state: string; reason: string; account_id: string }[]
+  config_fingerprint: string
+  login_type: string
+  storage: {
+    enable_comments: boolean
+    enable_sub_comments: boolean
+    enable_media: boolean
+    headless: boolean
+    request_interval: number
+    start_page: number
+  }
+  purpose: string
+  retry_count: number
+  shards: {
+    shard_id: string
+    target: string
+    status: string
+    current_page: number
+    attempts: number
+    skip_reason: 'content_limit' | 'not_executed' | null
+    reauth_requested: boolean
+    reauth_verified_at: string | null
+    verification: {
+      session_id: string
+      phase: 'queued' | 'ready' | 'auto_solving' | 'awaiting_human' | 'awaiting_access' | 'checking' | 'verified' | 'cooling_down' | 'expired' | 'closed'
+      requested: boolean
+      message: string | null
+      event_id?: string
+      attempts?: number
+      max_attempts?: number
+      operation?: string
+      deadline?: string
+      first_seen_at?: string
+      checked_at?: string
+      last_result?: string | null
+      human_takeover?: boolean
+    } | null
+    last_error: string | null
+    stored_content_count: number
+    stored_comment_count: number
+    account_id: string | null
+    worker_id: string | null
+  }[]
+  task_id: string
+  name: string
+  platform: string
+  crawler_type: string
+  status: string
+  targets: string[]
+  filters: Record<string, unknown>
+  account_ids: string[]
+  proxy_pool_id: string | null
+  save_option: string
+  recovery_policy: string
+  total_quota: number | null
+  total_comment_quota: number | null
+  content_count: number
+  comment_count: number
+  stored_content_count: number
+  stored_comment_count: number
+  unassigned_stored_content_count: number
+  unassigned_stored_comment_count: number
+  failure_count: number
+  duplicate_count: number
+  current_target: string | null
+  current_page: number
+  checkpoint_version: number
+  schedule_interval_minutes: number | null
+  next_run_at: string | null
+  run_number: number
+  last_error: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskCreatePayload {
+  schedule_interval_minutes?: number | null
+  name: string
+  platform: string
+  crawler_type: string
+  login_type: string
+  targets: string[]
+  account_ids: string[]
+  proxy_pool_id?: string | null
+  filters: Record<string, unknown>
+  content_limit?: number | null
+  comment_limit?: number | null
+  enable_comments: boolean
+  enable_sub_comments: boolean
+  enable_media: boolean
+  start_page: number
+  request_interval: number
+  headless: boolean
+  save_option: string
+  recovery_policy: string
+}
+
+export interface Capability {
+  platform: string
+  label: string
+  crawler_types: string[]
+  post_filters?: string[]
+  fields: {
+    key: string
+    label: string
+    supported: boolean
+    values: { value: string; label: string }[]
+  }[]
+}
+
+export interface AccountRecord {
+  risk_state: string
+  risk_reason: string | null
+  restriction_until: string | null
+  busy: boolean
+  account_id: string
+  name: string
+  platform: string
+  login_type: string
+  login_status: string
+  profile_path: string
+  failure_count: number
+  needs_attention: boolean
+  last_error: string | null
+  last_verified_at: string | null
+}
+
+export interface ProxyPoolRecord {
+  pool_id: string
+  name: string
+  provider: string
+  enabled: boolean
+  endpoint_count: number
+  healthy_endpoint_count: number
+}
+
+export const taskApi = {
+  list: (params?: {
+    status?: string
+    platform?: string
+    keyword?: string
+    limit?: number
+    offset?: number
+  }) => api.get<{ items: TaskRecord[]; total: number }>('/tasks', { params }),
+  create: (payload: TaskCreatePayload) =>
+    api.post<TaskRecord>('/tasks', payload),
+  update: (taskId: string, payload: TaskCreatePayload, fingerprint: string) =>
+    api.patch<TaskRecord>(`/tasks/${taskId}`, {
+      ...payload,
+      expected_fingerprint: fingerprint,
+    }),
+  get: (taskId: string) => api.get<TaskRecord>(`/tasks/${taskId}`),
+  remove: (taskId: string, deleteResults: boolean) =>
+    api.delete(`/tasks/${taskId}`, {
+      params: { delete_results: deleteResults },
+    }),
+  clearResults: (taskId: string) => api.delete(`/tasks/${taskId}/results`),
+  action: (
+    taskId: string,
+    action: 'start' | 'pause' | 'resume' | 'stop' | 'retry' | 'reset' | 'run',
+  ) => api.post<TaskRecord>(`/tasks/${taskId}/${action}`),
+  logs: (taskId: string, limit = 300) =>
+    api.get(`/tasks/${taskId}/logs`, { params: { limit } }),
+  results: (
+    taskId: string,
+    params?: { limit?: number; offset?: number; keyword?: string },
+  ) => api.get(`/tasks/${taskId}/results`, { params }),
+  exportUrl: (taskId: string, format = 'csv') =>
+    `/api/tasks/${taskId}/export?format=${format}`,
+  qrCodeUrl: (taskId: string) => `/api/tasks/${taskId}/qrcode`,
+  capabilities: () => api.get<Capability[]>('/config/capabilities'),
+}
+
+export const accountApi = {
+  list: (platform?: string) =>
+    api.get<AccountRecord[]>('/accounts', { params: { platform } }),
+  create: (payload: { name: string; platform: string; login_type: string }) =>
+    api.post('/accounts', payload),
+  update: (accountId: string, payload: Record<string, unknown>) =>
+    api.patch(`/accounts/${accountId}`, payload),
+  login: (accountId: string) => api.post(`/accounts/${accountId}/login`),
+  health: (accountId: string) => api.post(`/accounts/${accountId}/health`),
+}
+
+export const proxyPoolApi = {
+  list: () => api.get<ProxyPoolRecord[]>('/proxy-pools'),
+  create: (payload: {
+    name: string
+    provider: string
+    endpoints: { url: string }[]
+  }) => api.post('/proxy-pools', payload),
+  test: (poolId: string) => api.post(`/proxy-pools/${poolId}/test`),
+}
+
+export interface WorkerRecord {
+  instance: string
+  online: boolean
+  accepting_tasks: boolean
+  seen_at: string
+  started_at: string | null
+  hostname: string | null
+  process_id: number | null
+  assignment: {
+    task_id: string
+    task_name: string
+    task_status: string
+    risk_blocked: boolean
+    last_error: string | null
+    verification_phase?: string | null
+    platform: string
+    shard_id: string
+    shard_index: number
+    shard_status: string
+    target: string
+    current_page: number
+    attempt: number
+    heartbeat_at: string | null
+    account_name: string | null
+    content_count: number
+    comment_count: number
+  } | null
+}
+
+export const workerApi = {
+  list: (includeOffline = false) =>
+    api.get<WorkerRecord[]>('/workers', {
+      params: { include_offline: includeOffline },
+    }),
+  setAccepting: (instance: string, accepting: boolean) =>
+    api.patch<WorkerRecord>(`/workers/${encodeURIComponent(instance)}`, {
+      accepting_tasks: accepting,
+    }),
+  taskAction: (
+    instance: string,
+    assignment: NonNullable<WorkerRecord['assignment']>,
+    action: 'pause' | 'stop',
+  ) =>
+    api.post(`/workers/${encodeURIComponent(instance)}/task-action`, {
+      task_id: assignment.task_id,
+      shard_id: assignment.shard_id,
+      attempt: assignment.attempt,
+      action,
+    }),
+}

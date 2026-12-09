@@ -21,11 +21,43 @@ import csv
 import json
 import os
 import pathlib
+from tempfile import NamedTemporaryFile
+from weakref import WeakValueDictionary
 from typing import Dict, List
 import aiofiles
 import config
 from tools.utils import utils
 from tools.words import AsyncWordCloudGenerator
+
+_csv_locks = WeakValueDictionary()
+
+
+def _append_csv(file_path, item):
+    path = pathlib.Path(file_path)
+    headers = []
+    if path.exists() and path.stat().st_size:
+        with path.open(newline='', encoding='utf-8-sig') as source:
+            headers = next(csv.reader(source), [])
+    expanded = list(dict.fromkeys([*headers, *item]))
+    if headers and expanded != headers:
+        with NamedTemporaryFile(dir=path.parent, suffix='.partial', delete=False) as temporary:
+            temporary_path = pathlib.Path(temporary.name)
+        try:
+            with path.open(newline='', encoding='utf-8-sig') as source, temporary_path.open('w', newline='', encoding='utf-8-sig') as output:
+                writer = csv.DictWriter(output, fieldnames=expanded)
+                writer.writeheader()
+                writer.writerows(csv.DictReader(source))
+                writer.writerow(item)
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+        return
+    with path.open('a', newline='', encoding='utf-8-sig') as output:
+        writer = csv.DictWriter(output, fieldnames=expanded)
+        if not headers:
+            writer.writeheader()
+        writer.writerow(item)
+
 
 class AsyncFileWriter:
     def __init__(self, platform: str, crawler_type: str):
@@ -45,13 +77,15 @@ class AsyncFileWriter:
 
     async def write_to_csv(self, item: Dict, item_type: str):
         file_path = self._get_file_path('csv', item_type)
-        async with self.lock:
-            file_exists = os.path.exists(file_path)
-            async with aiofiles.open(file_path, 'a', newline='', encoding='utf-8-sig') as f:
-                writer = csv.DictWriter(f, fieldnames=item.keys())
-                if not file_exists or await f.tell() == 0:
-                    await writer.writeheader()
-                await writer.writerow(item)
+        lock = _csv_locks.setdefault(str(pathlib.Path(file_path).resolve()), asyncio.Lock())
+        async with lock:
+            write = asyncio.create_task(asyncio.to_thread(_append_csv, file_path, item))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # Keep the path lock until the background file operation finishes.
+                await write
+                raise
 
     async def write_to_jsonl(self, item: Dict, item_type: str):
         file_path = self._get_file_path('jsonl', item_type)

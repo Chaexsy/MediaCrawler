@@ -1,0 +1,15 @@
+.git
+.github
+.env
+.env.*
+**/mysql.env
+.venv
+venv
+**/__pycache__
+**/node_modules
+api/webui
+data
+browser_data
+temp_image
+database/*.db*
+docs/DEPLOYMENT_HANDOFF_20261123.md

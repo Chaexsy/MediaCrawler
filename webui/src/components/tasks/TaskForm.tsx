@@ -1,0 +1,480 @@
+import { useState } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
+import api, {
+  taskApi,
+  type Capability,
+  type AccountRecord,
+  type ProxyPoolRecord,
+  type TaskCreatePayload,
+  type TaskRecord,
+} from '@/lib/api'
+import { KeywordGroups, initialKeywordGroups } from './KeywordGroups'
+import { CitySelect, type CityChoice } from './CitySelect'
+
+export const publishWindows: Record<string, string> = {
+  '1': '一天内',
+  '7': '一周内',
+  '30': '一个月内',
+  '180': '半年内',
+  '365': '一年内',
+}
+
+export function errorText(error: unknown) {
+  const detail = isAxiosError(error) ? error.response?.data?.detail : undefined
+  if (Array.isArray(detail)) return detail.map((e) => e.msg).join('；')
+  return typeof detail === 'string'
+    ? detail
+    : error instanceof Error
+      ? error.message
+      : '请求失败'
+}
+export const modeLabels: Record<string, string> = {
+  search: '关键词搜索',
+  detail: '内容详情',
+  creator: '创作者作品',
+}
+
+export function TaskForm({
+  caps,
+  accounts,
+  pools,
+  onSave,
+  onClose,
+  initial,
+}: {
+  caps: Capability[]
+  accounts: AccountRecord[]
+  pools: ProxyPoolRecord[]
+  onSave: (id: string) => void
+  onClose: () => void
+  initial?: TaskRecord
+}) {
+  const client = useQueryClient()
+  const options = useQuery({
+    queryKey: ['task-options'],
+    queryFn: async () => (await api.get('/config/task-options')).data,
+  })
+  const [platform, setPlatform] = useState(initial?.platform || 'xhs')
+  const [scheduled, setScheduled] = useState(!!initial?.schedule_interval_minutes)
+  const [mode, setMode] = useState(initial?.crawler_type || 'search')
+  const [comments, setComments] = useState(
+    initial?.storage.enable_comments ?? true,
+  )
+  const [operator, setOperator] = useState<'any' | 'all'>(
+    initial?.filters.keyword_operator === 'all' ? 'all' : 'any',
+  )
+  const [groups, setGroups] = useState(() => initialKeywordGroups(initial))
+  const initialCity = initial?.filters.city
+    ? {
+        name: String(initial.filters.city),
+        code: initial.filters.city_code
+          ? String(initial.filters.city_code)
+          : undefined,
+      }
+    : undefined
+  const [city, setCity] = useState<CityChoice | undefined>(initialCity)
+  const legacyDates = !!(initial?.filters.date_from || initial?.filters.date_to)
+  const [period, setPeriod] = useState(
+    String(
+      initial?.filters.published_within ||
+        (legacyDates
+          ? 'legacy'
+          : initial?.filters.time_range === '0'
+            ? ''
+            : initial?.filters.time_range || ''),
+    ),
+  )
+  const save = useMutation({
+    mutationFn: (cfg: TaskCreatePayload) =>
+      initial
+        ? taskApi.update(initial.task_id, cfg, initial.config_fingerprint)
+        : taskApi.create(cfg),
+    onSuccess: (r) => {
+      client.setQueryData(['task', r.data.task_id], r.data)
+      void client.invalidateQueries({ queryKey: ['records'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+      onSave(r.data.task_id)
+    },
+  })
+  const cap = caps.find((c) => c.platform === platform)
+  const fields =
+    mode === 'search'
+      ? (cap?.fields.filter((f) => f.supported && f.key !== 'time_range') ?? [])
+      : []
+  return (
+    <form
+      className="task-form create-form"
+      onSubmit={(e) => {
+        e.preventDefault()
+        const data = new FormData(e.currentTarget)
+        const str = (k: string) => String(data.get(k) ?? '')
+        const targets =
+          mode === 'search'
+            ? [
+                ...new Set(
+                  groups.flatMap((group) =>
+                    group.terms.map((term) => term.trim()),
+                  ),
+                ),
+              ]
+            : str('targets')
+                .split(/[,，\n]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+        save.mutate({
+          name: str('name').trim(),
+          platform,
+          crawler_type: mode,
+          login_type: initial?.login_type || 'qrcode',
+          targets,
+          account_ids: data.getAll('account').map(String),
+          proxy_pool_id: str('proxy') || null,
+          filters: {
+            ...Object.fromEntries(fields.map((f) => [f.key, str(f.key)])),
+            ...(mode === 'search'
+              ? {
+                  keyword_operator: operator,
+                  keyword_groups: groups.map((group) => ({
+                    ...group,
+                    terms: group.terms.map((term) => term.trim()),
+                  })),
+                }
+              : {}),
+            ...(period && period !== 'legacy'
+              ? { published_within: period }
+              : {}),
+            ...(period === 'legacy'
+              ? Object.fromEntries(
+                  ['date_from', 'date_to', 'time_range']
+                    .filter(
+                      (k) =>
+                        initial?.filters[k] &&
+                        (k !== 'time_range' || mode === 'search'),
+                    )
+                    .map((k) => [k, initial!.filters[k]]),
+                )
+              : {}),
+            ...(city
+              ? {
+                  city: city.name,
+                  ...(city.code ? { city_code: city.code } : {}),
+                }
+              : {}),
+          },
+          content_limit: str('content') ? Number(str('content')) : null,
+          comment_limit: Number(str('comments')),
+          enable_comments: comments,
+          enable_sub_comments: comments && data.has('sub'),
+          enable_media: data.has('media'),
+          start_page: Number(str('page') || 1),
+          request_interval: Number(str('interval')),
+          headless: data.has('headless'),
+          save_option: str('storage'),
+          recovery_policy: str('recovery'),
+          schedule_interval_minutes: scheduled ? Number(str('schedule_interval')) : null,
+        })
+      }}
+    >
+      <h3>基本信息</h3>
+      <div className="task-grid">
+        <label>
+          任务名称
+          <input
+            name="name"
+            required
+            maxLength={255}
+            autoFocus
+            defaultValue={initial?.name}
+          />
+        </label>
+        <label>
+          平台
+          <select
+            aria-label="平台"
+            value={platform}
+            disabled={!!initial}
+            onChange={(e) => setPlatform(e.target.value)}
+          >
+            {caps.map((c) => (
+              <option key={c.platform} value={c.platform}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          采集类型
+          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+            {cap?.crawler_types.map((m) => (
+              <option key={m} value={m}>
+                {modeLabels[m]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <h3>采集目标</h3>
+      {mode === 'search' ? (
+        <KeywordGroups
+          groups={groups}
+          operator={operator}
+          onChange={setGroups}
+          onOperatorChange={setOperator}
+        />
+      ) : (
+        <label>
+          {mode === 'detail' ? '内容 ID 或链接' : '创作者 ID 或链接'}
+          <textarea
+            name="targets"
+            defaultValue={
+              initial?.crawler_type !== 'search'
+                ? initial?.targets.join('\n')
+                : ''
+            }
+            required
+            rows={3}
+            placeholder="每行一个目标，也支持中文逗号分隔"
+          />
+        </label>
+      )}
+      <h3>筛选条件</h3>
+      <div className="task-grid" key={platform + mode}>
+        {fields.map((f) => (
+          <label key={f.key}>
+            {f.label}
+            <select
+              name={f.key}
+              aria-label={f.label}
+              defaultValue={String(
+                initial?.filters[f.key] || f.values[0]?.value || '',
+              )}
+            >
+              {f.values.map((v) => (
+                <option key={v.value} value={v.value}>
+                  {v.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        ))}
+      </div>
+      <div className="task-grid">
+        <label>
+          发布时间
+          <select
+            aria-label="发布时间"
+            value={period}
+            onChange={(e) => setPeriod(e.target.value)}
+          >
+            <option value="">不限时间</option>
+            {Object.entries(publishWindows).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+            {legacyDates && (
+              <option value="legacy">
+                保留原日期范围 · {String(initial?.filters.date_from || '不限')}{' '}
+                至 {String(initial?.filters.date_to || '不限')}
+              </option>
+            )}
+          </select>
+        </label>
+        <CitySelect initial={initialCity} onChange={setCity} />
+      </div>
+      <p className="notice">
+        每轮采集按实际启动时间计算范围，定时运行和“运行新一轮”都会更新。暂停继续、登录恢复和重试沿用当轮断点与时间范围。
+        一个月、半年、一年按 30、180、365 天计算。小红书的一天、一周、半年直接使用对应的原生筛选，一个月使用半年档后精确过滤，一年使用全部结果后精确过滤。
+        城市 / 地点匹配地点、标题、正文和标签，可在日志查看排除原因。
+      </p>
+      <h3>运行计划</h3>
+      <div className="task-grid">
+        <label>
+          运行方式
+          <select aria-label="运行方式" value={scheduled ? 'interval' : 'manual'} onChange={(e) => setScheduled(e.target.value === 'interval')}>
+            <option value="manual">手动运行</option>
+            <option value="interval">按间隔定时运行</option>
+          </select>
+        </label>
+        {scheduled && (
+          <label>
+            运行间隔（分钟）
+            <input name="schedule_interval" type="number" min="5" max="525600" required defaultValue={initial?.schedule_interval_minutes || 1440} />
+            <small>60 分钟为每小时，1440 分钟为每天。</small>
+          </label>
+        )}
+      </div>
+      {scheduled && <p className="notice">保存后点击“开始”启动首轮，后续按间隔运行。上一轮未完成时等待完成后再启动下一轮。暂停、停止会挂起定时运行，继续后恢复。已采集数据按任务累计去重。</p>}
+      <h3>运行与存储</h3>
+      <fieldset>
+        <legend>采集账号</legend>
+        <div className="task-checks" key={platform}>
+          {accounts
+            .filter((a) => a.platform === platform)
+            .map((a) => (
+              <label key={a.account_id}>
+                <input
+                  type="checkbox"
+                  name="account"
+                  value={a.account_id}
+                  defaultChecked={initial?.account_ids.includes(a.account_id)}
+                />
+                {a.name}
+              </label>
+            ))}
+          <small>未选择时，为此任务创建独立扫码账号。</small>
+          <small>选择一个账号即可供全部关键词分片依次使用，并复用登录态。</small>
+        </div>
+      </fieldset>
+      <div className="task-grid">
+        <label>
+          代理池
+          <select name="proxy" defaultValue={initial?.proxy_pool_id || ''}>
+            <option value="">直连</option>
+            {pools
+              .filter((p) => p.enabled || p.pool_id === initial?.proxy_pool_id)
+              .map((p) => (
+                <option key={p.pool_id} value={p.pool_id}>
+                  {p.name}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label>
+          存储方式
+          <select
+            name="storage"
+            key={options.data?.storage}
+            defaultValue={initial?.save_option || options.data?.storage}
+          >
+            <option value={options.data?.storage}>
+              {options.data
+                ? options.data.storage === 'db'
+                  ? 'MySQL'
+                  : 'SQLite'
+                : '读取环境…'}
+            </option>
+            {['json', 'jsonl', 'csv', 'excel'].map((f) => (
+              <option key={f} value={f}>
+                数据库 + {f.toUpperCase()}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          中断恢复
+          <select
+            name="recovery"
+            defaultValue={initial?.recovery_policy || 'auto'}
+          >
+            <option value="auto">自动重新入队</option>
+            <option value="manual">手动继续</option>
+          </select>
+        </label>
+        <label>
+          任务内容上限（留空不限）
+          <input
+            type="number"
+            name="content"
+            min={Math.max(1, initial?.content_count || 0)}
+            max="10000"
+            defaultValue={initial?.total_quota ?? ''}
+            placeholder="不限"
+          />
+        </label>
+        <label>
+          任务评论上限
+          <input
+            type="number"
+            name="comments"
+            min={Math.max(1, initial?.comment_count || 0)}
+            max="10000"
+            defaultValue={initial?.total_comment_quota || 10}
+            required
+          />
+        </label>
+        {mode === 'search' && (
+          <label>
+            起始页
+            <input
+              type="number"
+              name="page"
+              min="1"
+              defaultValue={initial?.storage.start_page || 1}
+              required
+            />
+          </label>
+        )}
+        <label>
+          请求间隔（秒，账号最低 5 秒）
+          <input
+            type="number"
+            name="interval"
+            min="0.1"
+            max="3600"
+            step="0.1"
+            defaultValue={initial?.storage.request_interval || 5}
+            required
+          />
+        </label>
+      </div>
+      <div className="task-checks">
+        <label>
+          <input
+            type="checkbox"
+            checked={comments}
+            onChange={(e) => setComments(e.target.checked)}
+          />
+          采集评论
+        </label>
+        {comments && (
+          <label>
+            <input
+              type="checkbox"
+              name="sub"
+              defaultChecked={initial?.storage.enable_sub_comments}
+            />
+            采集子评论
+          </label>
+        )}
+        {platform !== 'tieba' && (
+          <label>
+            <input
+              type="checkbox"
+              name="media"
+              defaultChecked={initial?.storage.enable_media}
+            />
+            下载媒体
+          </label>
+        )}
+        {['xhs', 'dy', 'wb'].includes(platform) ? <p>使用统一有界面 Chromium · 1280×800 · zh-CN · Asia/Shanghai</p> : (
+        <label>
+          <input
+            type="checkbox"
+            name="headless"
+            defaultChecked={initial?.storage.headless ?? true}
+          />
+          无头浏览器
+        </label>)}
+
+      </div>
+      {(save.error || options.error) && (
+        <p role="alert">{errorText(save.error || options.error)}</p>
+      )}
+      {initial && (
+        <p className="notice">
+          仅修改内容上限会保留分片统计。放宽已达到的上限后，任务等待手动继续，重新分页并自动去重。修改其他配置后任务回到草稿，保留已采集数据，从配置的起始页执行。
+        </p>
+      )}
+      <div className="form-footer">
+        <button className="primary" disabled={save.isPending || !options.data}>
+          {save.isPending ? '正在保存…' : initial ? '保存修改' : '保存草稿'}
+        </button>
+        <button type="button" onClick={onClose}>
+          取消
+        </button>
+      </div>
+    </form>
+  )
+}

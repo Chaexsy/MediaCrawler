@@ -21,15 +21,17 @@
 # @Desc    : Xiaohongshu storage implementation class
 import json
 import os
+from config.regions import REGION_FIELDS, note_region, public_ip_location
 from datetime import datetime
 from typing import List, Dict, Any
 
-from sqlalchemy import select, update, delete
+from sqlalchemy import case, select, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from base.base_crawler import AbstractStore
 from database.db_session import get_session
+from database import task_mapping as managed
 from database.models import XhsNote, XhsNoteComment
 
 from tools.async_file_writer import AsyncFileWriter
@@ -124,6 +126,8 @@ class XhsDbStoreImplement(AbstractStore):
         super().__init__(**kwargs)
 
     async def store_content(self, content_item: Dict):
+        if managed.active():
+            return await managed.save("xhs", content_item, comment=False)
         note_id = content_item.get("note_id")
         if not note_id:
             return
@@ -139,6 +143,9 @@ class XhsDbStoreImplement(AbstractStore):
         note = XhsNote(
             creator_hash=content_item.get("creator_hash"),
             nickname=content_item.get("nickname"),
+            location=content_item.get("location"),
+            ip_location=public_ip_location(content_item) or None,
+            **note_region(content_item),
             add_ts=add_ts,
             last_modify_ts=last_modify_ts,
             note_id=content_item.get("note_id"),
@@ -165,13 +172,26 @@ class XhsDbStoreImplement(AbstractStore):
         last_modify_ts = int(get_current_timestamp())
         update_data = {
             "last_modify_ts": last_modify_ts,
+            "nickname": content_item.get("nickname") or None,
+            "location": content_item.get("location") or None,
+            "ip_location": public_ip_location(content_item) or None,
             "liked_count": str(content_item.get("liked_count")),
             "collected_count": str(content_item.get("collected_count")),
             "comment_count": str(content_item.get("comment_count")),
             "share_count": str(content_item.get("share_count")),
             "last_update_time": content_item.get("last_update_time"),
         }
-        stmt = update(XhsNote).where(XhsNote.note_id == note_id).values(**update_data)
+        update_data = {key: value for key, value in update_data.items() if value is not None}
+        previous = (await session.execute(select(XhsNote.__table__).where(XhsNote.note_id == note_id))).mappings().first()
+        region_input = {**update_data, **{key: content_item.get(key) for key in REGION_FIELDS}}
+        update_data.update(note_region(region_input, dict(previous) if previous else None))
+        stmt = update(XhsNote).where(XhsNote.note_id == note_id)
+        if place := update_data.get("location"):
+            # MySQL evaluates assignments in order. Compare against the previous place first.
+            keep_label = case((XhsNote.location == place, XhsNote.app_location_label), else_=None)
+            stmt = stmt.ordered_values((XhsNote.app_location_label, keep_label), *update_data.items())
+        else:
+            stmt = stmt.values(**update_data)
         await session.execute(stmt)
 
     async def content_is_exist(self, session: AsyncSession, note_id: str) -> bool:
@@ -180,6 +200,8 @@ class XhsDbStoreImplement(AbstractStore):
         return result.first() is not None
 
     async def store_comment(self, comment_item: Dict):
+        if managed.active():
+            return await managed.save("xhs", comment_item, comment=True)
         if not comment_item:
             return
         async with get_session() as session:
@@ -195,6 +217,8 @@ class XhsDbStoreImplement(AbstractStore):
         add_ts = int(get_current_timestamp())
         last_modify_ts = int(get_current_timestamp())
         comment = XhsNoteComment(
+            **note_region(comment_item),
+            ip_location=public_ip_location(comment_item) or None,
             creator_hash=comment_item.get("creator_hash"),
             nickname=comment_item.get("nickname"),
             add_ts=add_ts,
@@ -218,6 +242,12 @@ class XhsDbStoreImplement(AbstractStore):
             "like_count": str(comment_item.get("like_count")),
             "sub_comment_count": int(comment_item.get("sub_comment_count", 0) or 0),
         }
+        if comment_item.get("nickname"):
+            update_data["nickname"] = comment_item["nickname"]
+        if ip_location := public_ip_location(comment_item):
+            update_data["ip_location"] = ip_location
+        previous = (await session.execute(select(XhsNoteComment.__table__).where(XhsNoteComment.comment_id == comment_id))).mappings().first()
+        update_data.update(note_region(update_data, dict(previous) if previous else None))
         stmt = update(XhsNoteComment).where(XhsNoteComment.comment_id == comment_id).values(**update_data)
         await session.execute(stmt)
 

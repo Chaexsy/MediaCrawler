@@ -25,11 +25,14 @@
 
 import base64
 import json
+import os
 import random
 import re
 import urllib
 import urllib.parse
 from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict, List, Optional, Tuple, cast
 
 import httpx
@@ -98,7 +101,20 @@ def show_qrcode(qr_code) -> None:  # type: ignore
     new_image.paste(image, (10, 10))
     draw = ImageDraw.Draw(new_image)
     draw.rectangle((0, 0, width + 19, height + 19), outline=(0, 0, 0), width=1)
-    del ImageShow.UnixViewer.options["save_all"]
+    qr_code_path = os.getenv("MEDIACRAWLER_QR_CODE_PATH")
+    if qr_code_path:
+        target = Path(qr_code_path)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as output:
+            temporary = Path(output.name)
+        try:
+            new_image.save(temporary, format="PNG")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        utils.logger.info("Login QR code is ready in the configured file")
+        return
+
+    ImageShow.UnixViewer.options.pop("save_all", None)
     new_image.show()
 
 
@@ -192,23 +208,17 @@ def format_proxy_info(ip_proxy_info) -> Tuple[Optional[Dict], Optional[str]]:
     from proxy.proxy_ip_pool import IpInfoModel
     ip_proxy_info = cast(IpInfoModel, ip_proxy_info)
 
-    # Playwright proxy server should be in format "host:port" without protocol prefix
-    server = f"{ip_proxy_info.ip}:{ip_proxy_info.port}"
-    
-    playwright_proxy = {
-        "server": server,
-    }
-    
-    # Only add username and password if they are not empty
-    if ip_proxy_info.user and ip_proxy_info.password:
-        playwright_proxy["username"] = ip_proxy_info.user
-        playwright_proxy["password"] = ip_proxy_info.password
-    
-    # httpx 0.28.1 requires passing proxy URL string directly, not a dictionary
-    if ip_proxy_info.user and ip_proxy_info.password:
-        httpx_proxy = f"http://{ip_proxy_info.user}:{ip_proxy_info.password}@{ip_proxy_info.ip}:{ip_proxy_info.port}"
-    else:
-        httpx_proxy = f"http://{ip_proxy_info.ip}:{ip_proxy_info.port}"
+    from urllib.parse import quote
+    scheme = (ip_proxy_info.protocol or 'http').rstrip(':/')
+    host = f'[{ip_proxy_info.ip}]' if ':' in ip_proxy_info.ip else ip_proxy_info.ip
+    server = f'{scheme}://{host}:{ip_proxy_info.port}'
+    playwright_proxy = {'server': server}
+    httpx_proxy = server
+    if ip_proxy_info.user:
+        playwright_proxy.update(username=ip_proxy_info.user,password=ip_proxy_info.password or '')
+        user = quote(ip_proxy_info.user, safe='')
+        password = quote(ip_proxy_info.password or '', safe='')
+        httpx_proxy = f'{scheme}://{user}:{password}@{host}:{ip_proxy_info.port}'
     return playwright_proxy, httpx_proxy
 
 

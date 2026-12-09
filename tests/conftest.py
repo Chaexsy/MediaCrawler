@@ -21,12 +21,23 @@ Pytest configuration and shared fixtures
 """
 
 import pytest
+from unittest.mock import AsyncMock
 import sys
 from pathlib import Path
 
 # Add project root to Python path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
+
+
+@pytest.fixture(autouse=True)
+def isolate_response_archive_io(request, monkeypatch):
+    """Existing adapter unit tests isolate archive I/O; raw archive tests exercise the real sink."""
+    if request.path.name.startswith("test_raw_archive"):
+        return
+    from database import raw_archive
+    for name in ("capture", "capture_http", "capture_playwright"):
+        monkeypatch.setattr(raw_archive, name, AsyncMock())
 
 
 @pytest.fixture(scope="session")
@@ -96,3 +107,9 @@ def sample_xhs_creator():
         "interaction": 50000,
         "tag_list": '{"profession": "Designer", "interest": "Photography"}'
     }
+
+
+@pytest.fixture(autouse=True)
+def isolate_request_pacing(request, monkeypatch):
+    if request.path.name not in ("test_browser_accounts.py", "test_shared_request_guard.py"):
+        monkeypatch.setattr("tools.request_guard.interruptible_wait", AsyncMock())

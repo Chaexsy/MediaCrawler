@@ -16,6 +16,7 @@
 # 详细许可条款请参阅项目根目录下的LICENSE文件。
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
+import os
 from enum import Enum
 from typing import Optional, Literal
 from pydantic import BaseModel, Field
@@ -72,7 +73,10 @@ class CrawlerStartRequest(BaseModel):
     enable_comments: bool = True
     enable_sub_comments: bool = False
     enable_media: bool = False
-    save_option: SaveDataOptionEnum = SaveDataOptionEnum.JSONL
+    save_option: SaveDataOptionEnum = Field(
+        default=os.getenv("MEDIACRAWLER_SAVE_DATA_OPTION", SaveDataOptionEnum.JSONL.value),
+        validate_default=True,
+    )
     cookies: str = ""
     headless: bool = False
     max_notes_count: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT)

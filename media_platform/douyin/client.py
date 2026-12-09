@@ -28,8 +28,11 @@ from playwright.async_api import BrowserContext
 
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
+from database import task_mapping as managed
+from database import raw_archive
 from tools import utils
 from tools.httpx_util import make_async_client
+from tools.request_guard import RequestGuard
 from var import request_keyword_var
 
 if TYPE_CHECKING:
@@ -38,11 +41,6 @@ if TYPE_CHECKING:
 from .exception import *
 from .field import *
 from .help import *
-
-# 抖音边缘网关 ArgusSecurityPlugin 要求的请求头。网关目前不校验取值，
-# 传固定字符串即可；将来若开始真校验，会重新出现 "Signature Not Found"。
-DOUYIN_ARGUS_HEADER_VALUE = "1"
-
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
@@ -57,14 +55,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         proxy_ip_pool: Optional["ProxyIpPool"] = None,
     ):
         self.proxy = proxy
+        self.request_guard = RequestGuard()
         self.timeout = timeout
         self.headers = headers
-        # 抖音边缘网关的 ArgusSecurityPlugin 会对这批接口做业务前置校验，缺少
-        # x-tt-argus 头时直接 403，响应体为
-        # "Blocked by ArgusSecurityPlugin Uifid Not Found"（补了 uifid 但没这个头则是
-        # "... Signature Not Found"）。当前网关尚未校验该头的值，可传任意字符串；
-        # 一旦升级到真校验，需要改为 WebView 内注入 JS 让页面自带 SDK 补齐。
-        self.headers.setdefault("x-tt-argus", DOUYIN_ARGUS_HEADER_VALUE)
         uifid = cookie_dict.get("UIFID") or cookie_dict.get("UIFID_TEMP", "")
         if uifid:
             self.headers.setdefault("uifid", uifid)
@@ -101,26 +94,24 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             "version_name": "19.6.0",
             "update_version_code": "170400",
             "pc_client_type": "1",
-            "cookie_enabled": "true",
-            "browser_language": "zh-CN",
-            "browser_platform": "MacIntel",
-            "browser_name": "Chrome",
-            "browser_version": "125.0.0.0",
-            "browser_online": "true",
-            "engine_name": "Blink",
-            "os_name": "Mac OS",
-            "os_version": "10.15.7",
-            "cpu_core_num": "8",
-            "device_memory": "8",
-            "engine_version": "109.0",
             "platform": "PC",
-            "screen_width": "2560",
-            "screen_height": "1440",
-            'effective_type': '4g',
-            "round_trip_time": "50",
             "webid": get_web_id(),
             "msToken": local_storage.get("xmst"),
         }
+        from tools.browser_environment import browser_metadata
+        environment = await browser_metadata(self.playwright_page)
+        mapping = {"browser_language": "language", "browser_platform": "platform",
+                   "cpu_core_num": "hardwareConcurrency", "device_memory": "deviceMemory",
+                   "screen_width": "screenWidth", "screen_height": "screenHeight"}
+        for parameter, actual in mapping.items():
+            if environment.get(actual) is not None:
+                common_params[parameter] = str(environment[actual])
+        common_params["cookie_enabled"] = str(environment.get("cookieEnabled", False)).lower()
+        common_params["browser_online"] = str(environment.get("onLine", False)).lower()
+        import re
+        chrome = re.search(r"Chrome/([\d.]+)", environment.get("userAgent", ""))
+        if chrome:
+            common_params.update(browser_name="Chrome", browser_version=chrome.group(1))
         params.update(common_params)
         query_string = urllib.parse.urlencode(params)
 
@@ -134,18 +125,26 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             params["a_bogus"] = a_bogus
 
     async def request(self, method, url, **kwargs):
-        # Check whether the proxy has expired before each request
-        await self._refresh_proxy_if_expired()
+        async def operation():
+            return await self._request_once(method, url, **kwargs)
+        return await self.request_guard.run(operation, self)
 
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+    async def _request_once(self, method, url, **kwargs):
+        await managed.boundary()
+        # Check whether the proxy has expired before each request
+        if self._proxy_ip_pool and self._proxy_ip_pool.is_current_proxy_expired():
+            raise managed.BoundaryExit("proxy_expired")
+
+        response = await self.request_guard.send(self, "dy", method, url, client_factory=make_async_client, **kwargs)
+        await self.request_guard.classify(response)
+
         try:
             if response.text == "" or response.text == "blocked":
                 utils.logger.error(f"request params incrr, response.text: {response.text}")
                 raise Exception("account blocked")
             return response.json()
         except Exception as e:
-            raise DataFetchError(f"{e}, {response.text}")
+            raise DataFetchError("平台响应无法解析") from e
 
     async def get(self, uri: str, params: Optional[Dict] = None, headers: Optional[Dict] = None):
         """
@@ -294,7 +293,10 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         """
         result = []
         comments_has_more = 1
-        comments_cursor = 0
+        state = await managed.progress("comments",aweme_id)
+        comments_has_more = not state.get("done")
+        if managed.active() and (await managed.full("comment") or not await managed.admitted(aweme_id)): return []
+        comments_cursor = state.get("cursor",0)
         while comments_has_more and len(result) < max_count:
             comments_res = await self.get_aweme_comments(aweme_id, comments_cursor)
             comments_has_more = comments_res.get("has_more", 0)
@@ -310,6 +312,8 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
             await asyncio.sleep(crawl_interval)
             if not is_fetch_sub_comments:
+                await managed.checkpoint("comments",aweme_id,cursor=comments_cursor,done=not comments_has_more)
+                if await managed.full("comment"): break
                 continue
             # Get secondary reviews
             for comment in comments:
@@ -318,7 +322,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 if reply_comment_total > 0:
                     comment_id = comment.get("cid")
                     sub_comments_has_more = 1
-                    sub_comments_cursor = 0
+                    state = await managed.progress("replies",comment_id)
+                    sub_comments_has_more = not state.get("done")
+                    sub_comments_cursor = state.get("cursor",0)
 
                     while sub_comments_has_more:
                         sub_comments_res = await self.get_sub_comments(aweme_id, comment_id, sub_comments_cursor)
@@ -331,7 +337,11 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                         result.extend(sub_comments)
                         if callback:  # If there is a callback function, execute the callback function
                             await callback(aweme_id, sub_comments)
+                        await managed.checkpoint("replies",comment_id,cursor=sub_comments_cursor,done=not sub_comments_has_more)
+                        if await managed.full("comment"): break
                         await asyncio.sleep(crawl_interval)
+            await managed.checkpoint("comments",aweme_id,cursor=comments_cursor,done=not comments_has_more)
+            if await managed.full("comment"): break
         return result
 
     async def get_user_info(self, sec_user_id: str):
@@ -356,7 +366,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
     async def get_all_user_aweme_posts(self, sec_user_id: str, callback: Optional[Callable] = None):
         posts_has_more = 1
-        max_cursor = ""
+        state = await managed.progress("creator")
+        posts_has_more = int(not state.get("done"))
+        max_cursor = state.get("cursor", "")
         result = []
         while posts_has_more == 1:
             aweme_post_res = await self.get_user_aweme_posts(sec_user_id, max_cursor)
@@ -364,9 +376,12 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             max_cursor = aweme_post_res.get("max_cursor")
             aweme_list = aweme_post_res.get("aweme_list") if aweme_post_res.get("aweme_list") else []
             utils.logger.info(f"[DouYinClient.get_all_user_aweme_posts] get sec_user_id:{sec_user_id} video len : {len(aweme_list)}")
+            metrics = managed.begin_page()
             if callback:
                 await callback(aweme_list)
+            await managed.checkpoint("creator",cursor=max_cursor,done=not posts_has_more,metrics=metrics)
             result.extend(aweme_list)
+            if await managed.full("content"): break
         return result
 
     async def resolve_short_url(self, short_url: str) -> str:
@@ -381,6 +396,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             try:
                 utils.logger.info(f"[DouYinClient.resolve_short_url] Resolving short URL: {short_url}")
                 response = await client.get(short_url, timeout=10)
+                await raw_archive.capture_http("dy", "GET", short_url, response)
 
                 # Short links usually return a 302 redirect
                 if response.status_code in [301, 302, 303, 307, 308]:

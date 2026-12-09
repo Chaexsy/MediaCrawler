@@ -30,6 +30,23 @@ router = APIRouter(prefix="/data", tags=["data"])
 DATA_DIR = Path(__file__).parent.parent.parent / "data"
 
 
+async def pending_cleanup():
+    from api.services.task_store import get_task_repository
+    from api.services.task_deletion import hidden_task_files
+
+    repo = get_task_repository()
+    await repo.ensure_schema()
+    return await hidden_task_files(repo)
+
+
+def hidden_file(path, pending):
+    try:
+        parts = (DATA_DIR / path).resolve().relative_to(DATA_DIR.resolve()).parts
+    except ValueError:
+        return True
+    return len(parts) > 1 and parts[0] == "tasks" and (parts[1] == ".cleanup" or parts[1] in pending)
+
+
 def get_file_info(file_path: Path) -> dict:
     """Get file information"""
     stat = file_path.stat()
@@ -50,7 +67,7 @@ def get_file_info(file_path: Path) -> dict:
 
     return {
         "name": file_path.name,
-        "path": str(file_path.relative_to(DATA_DIR)),
+        "path": file_path.relative_to(DATA_DIR).as_posix(),
         "size": stat.st_size,
         "modified_at": stat.st_mtime,
         "record_count": record_count,
@@ -65,18 +82,21 @@ async def list_data_files(platform: Optional[str] = None, file_type: Optional[st
         return {"files": []}
 
     files = []
-    supported_extensions = {".json", ".csv", ".xlsx", ".xls"}
+    pending = await pending_cleanup()
+    supported_extensions = {".json", ".csv", ".xlsx", ".xls", ".jsonl"}
 
     for root, dirs, filenames in os.walk(DATA_DIR):
         root_path = Path(root)
         for filename in filenames:
             file_path = root_path / filename
+            if hidden_file(file_path.relative_to(DATA_DIR), pending):
+                continue
             if file_path.suffix.lower() not in supported_extensions:
                 continue
 
             # Platform filter
             if platform:
-                rel_path = str(file_path.relative_to(DATA_DIR))
+                rel_path = file_path.relative_to(DATA_DIR).as_posix()
                 if platform.lower() not in rel_path.lower():
                     continue
 
@@ -95,10 +115,29 @@ async def list_data_files(platform: Optional[str] = None, file_type: Optional[st
     return {"files": files}
 
 
+@router.get("/images/{file_path:path}")
+async def preview_image(file_path: str):
+    from api.services.result_images import IMAGE_TYPES
+
+    root = DATA_DIR.resolve()
+    path = (root / file_path).resolve()
+    if (
+        not path.is_relative_to(root)
+        or path.suffix.lower() not in IMAGE_TYPES
+        or not path.is_file()
+        or hidden_file(file_path, await pending_cleanup())
+    ):
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(path, headers={"X-Content-Type-Options": "nosniff"})
+
+
 @router.get("/files/{file_path:path}")
 async def get_file_content(file_path: str, preview: bool = True, limit: int = 100):
     """Get file content or preview"""
     full_path = DATA_DIR / file_path
+
+    if hidden_file(file_path, await pending_cleanup()):
+        raise HTTPException(404, "任务文件正在清理")
 
     if not full_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
@@ -121,6 +160,14 @@ async def get_file_content(file_path: str, preview: bool = True, limit: int = 10
                     if isinstance(data, list):
                         return {"data": data[:limit], "total": len(data)}
                     return {"data": data, "total": 1}
+            elif full_path.suffix == '.jsonl':
+                with full_path.open(encoding='utf-8') as src:
+                    rows, total = [], 0
+                    for line in src:
+                        if line.strip():
+                            if total < limit: rows.append(json.loads(line))
+                            total += 1
+                return {'data': rows, 'total': total}
             elif full_path.suffix == ".csv":
                 import csv
                 with open(full_path, "r", encoding="utf-8") as f:
@@ -142,7 +189,7 @@ async def get_file_content(file_path: str, preview: bool = True, limit: int = 10
                 df_count = pd.read_excel(full_path, usecols=[0])
                 total = len(df_count)
                 # Convert to list of dictionaries, handle NaN values
-                rows = df.where(pd.notnull(df), None).to_dict(orient='records')
+                rows = df.astype(object).where(pd.notnull(df), None).to_dict(orient='records')
                 return {
                     "data": rows,
                     "total": total,
@@ -167,6 +214,9 @@ async def get_file_content(file_path: str, preview: bool = True, limit: int = 10
 async def download_file(file_path: str):
     """Download file"""
     full_path = DATA_DIR / file_path
+
+    if hidden_file(file_path, await pending_cleanup()):
+        raise HTTPException(404, "任务文件正在清理")
 
     if not full_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
@@ -200,7 +250,7 @@ async def get_data_stats():
         "by_type": {}
     }
 
-    supported_extensions = {".json", ".csv", ".xlsx", ".xls"}
+    supported_extensions = {".json", ".csv", ".xlsx", ".xls", ".jsonl"}
 
     for root, dirs, filenames in os.walk(DATA_DIR):
         root_path = Path(root)
@@ -219,7 +269,7 @@ async def get_data_stats():
                 stats["by_type"][file_type] = stats["by_type"].get(file_type, 0) + 1
 
                 # Statistics by platform (inferred from path)
-                rel_path = str(file_path.relative_to(DATA_DIR))
+                rel_path = file_path.relative_to(DATA_DIR).as_posix()
                 for platform in ["xhs", "dy", "ks", "bili", "wb", "tieba", "zhihu"]:
                     if platform in rel_path.lower():
                         stats["by_platform"][platform] = stats["by_platform"].get(platform, 0) + 1

@@ -1,0 +1,48 @@
+import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import api, { type AccountRecord } from '@/lib/api'
+import { Modal } from './Modal'
+import { errorText } from './TaskForm'
+
+export const riskLabels: Record<string, string> = {
+  clear: '无待处理风险', verification: '等待安全验证', login_expired: '登录失效',
+  rate_limited: '请求限频', restricted: '账号限制', access_check: '访问待检查',
+  review: '处理记录',
+}
+
+export function AccountRisk({ account }: { account: AccountRecord }) {
+  const [open, setOpen] = useState(false)
+  return <><button onClick={() => setOpen(true)}>风险记录与处理</button>
+    {open && <RiskDialog account={account} onClose={() => setOpen(false)} />}</>
+}
+
+function RiskDialog({ account, onClose }: { account: AccountRecord; onClose: () => void }) {
+  const client = useQueryClient()
+  const [note, setNote] = useState('')
+  const [until, setUntil] = useState('')
+  const records = useQuery({ queryKey: ['risks', account.account_id],
+    queryFn: async () => (await api.get<{ event_id: string; state: string; reason: string; created_at: string; resolved_at: string | null; resolution: string | null; restriction_until: string | null }[]>(`/accounts/${account.account_id}/risk-events`)).data })
+  const update = useMutation({ mutationFn: (action: 'register' | 'clear') => api.post(`/accounts/${account.account_id}/risk-review`, {
+    action, note, state: 'restricted', restriction_until: until ? new Date(until).toISOString() : null,
+  }), onSuccess: async () => {
+    await Promise.all(['accounts', 'risks', 'board', 'task'].map(key => client.invalidateQueries({ queryKey: [key] })))
+  } })
+  return <Modal title={`${account.name} · 风险处理`} onClose={onClose}>
+    <p>{riskLabels[account.risk_state] || account.risk_state} {account.risk_reason}</p>
+    <p>处理结果用于解除请求阻断。限制到期后仍需人工确认，任务由用户继续。</p>
+    <label>处理备注<textarea value={note} onChange={e => setNote(e.target.value)} maxLength={1000} /></label>
+    <label>平台限制结束时间<input type="datetime-local" value={until} onChange={e => setUntil(e.target.value)} /></label>
+    <div className="task-actions">
+      <button disabled={!note.trim() || update.isPending} onClick={() => update.mutate('register')}>登记账号限制</button>
+      <button disabled={!note.trim() || update.isPending} onClick={() => update.mutate('clear')}>确认已处理并解除阻断</button>
+    </div>
+    {update.isSuccess && <p role="status">处理结果已保存，任务保持当前状态。</p>}
+    {(update.error || records.error) && <p role="alert">{errorText(update.error || records.error)}</p>}
+    {records.data?.map(event => <article className="resource-row" key={event.event_id}><div>
+      <strong>{riskLabels[event.state]}</strong><p>{event.reason}</p>
+      <small>{new Date(event.created_at).toLocaleString()} · {event.resolved_at ? '已处理' : '待处理'}</small>
+      {event.restriction_until && <p>限制期限 {new Date(event.restriction_until).toLocaleString()}</p>}
+      {event.resolution && <p>{event.resolution}</p>}
+    </div></article>)}
+  </Modal>
+}

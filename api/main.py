@@ -32,7 +32,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
-from .routers import crawler_router, data_router, websocket_router
+from .routers import crawler_router, data_router, websocket_router, tasks_router, capabilities_router, accounts_router, proxy_router
+from .services.task_service import get_task_service
 
 # Project root directory (used for running subprocesses like uv run main.py)
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -42,6 +43,15 @@ app = FastAPI(
     description="API for controlling MediaCrawler from WebUI",
     version="1.0.0"
 )
+
+@app.on_event("startup")
+async def startup_task_service():
+    await get_task_service().startup()
+
+
+@app.on_event("shutdown")
+async def shutdown_task_service():
+    await get_task_service().shutdown()
 
 # Get webui static files directory
 WEBUI_DIR = os.path.join(os.path.dirname(__file__), "webui")
@@ -63,7 +73,20 @@ app.add_middleware(
 # Register routers
 app.include_router(crawler_router, prefix="/api")
 app.include_router(data_router, prefix="/api")
+from .routers.raw_responses import router as raw_responses_router
+app.include_router(raw_responses_router, prefix="/api")
 app.include_router(websocket_router, prefix="/api")
+from .routers.websocket import tasks_ws
+app.include_router(tasks_ws)
+app.include_router(tasks_ws, prefix="/api")
+app.include_router(tasks_router, prefix="/api")
+app.include_router(capabilities_router, prefix="/api")
+app.include_router(accounts_router, prefix="/api")
+app.include_router(proxy_router, prefix="/api")
+from .routers.workers import router as workers_router
+app.include_router(workers_router, prefix="/api")
+from .routers.verification import router as verification_router
+app.include_router(verification_router, prefix="/api")
 
 
 @app.get("/")
@@ -71,7 +94,7 @@ async def serve_frontend():
     """Return frontend page"""
     index_path = os.path.join(WEBUI_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
     return {
         "message": "MediaCrawler WebUI API",
         "version": "1.0.0",
@@ -82,7 +105,10 @@ async def serve_frontend():
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok"}
+    repo = get_task_service().repo
+    roles = await repo.runtime_health()
+    return {'status':'ok', 'database':'sqlite' if repo.sqlite else 'mysql',
+            'workers':roles.get('worker',0),'schedulers':roles.get('scheduler',0)}
 
 
 @app.get("/api/env/check")
@@ -193,6 +219,10 @@ if os.path.exists(WEBUI_DIR):
     assets_dir = os.path.join(WEBUI_DIR, "assets")
     if os.path.exists(assets_dir):
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+    @app.get("/vite.svg", include_in_schema=False)
+    async def frontend_icon():
+        return FileResponse(os.path.join(WEBUI_DIR, "vite.svg"), media_type="image/svg+xml")
+
     # Mount logos directory
     logos_dir = os.path.join(WEBUI_DIR, "logos")
     if os.path.exists(logos_dir):

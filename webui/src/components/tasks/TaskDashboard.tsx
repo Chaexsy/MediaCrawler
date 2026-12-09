@@ -1,0 +1,1130 @@
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Activity,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  LayoutDashboard,
+  ListChecks,
+  Plus,
+  Pencil,
+  RefreshCw,
+  Search,
+  Server,
+  ShieldCheck,
+  Trash2,
+  Users,
+  Waypoints,
+} from 'lucide-react'
+import api, {
+  accountApi,
+  proxyPoolApi,
+  taskApi,
+  type TaskRecord,
+  type AccountRecord,
+} from '@/lib/api'
+import { Accounts, Pools } from './Resources'
+import { TaskForm, errorText, modeLabels, publishWindows } from './TaskForm'
+import { keywordExpression, type KeywordGroup } from './KeywordGroups'
+import { Modal } from './Modal'
+import { DeleteTask, canDelete } from './DeleteTask'
+import { Workers } from './Workers'
+import { BrowserVerification } from './BrowserVerification'
+import { liveVerificationPhases, verificationLabels } from './verificationState'
+import { SwitchAccount } from './SwitchAccount'
+import './tasks.css'
+
+const Results = lazy(() =>
+  import('./Results').then((module) => ({ default: module.Results })),
+)
+
+export const labels: Record<string, string> = {
+  draft: '草稿',
+  queued: '排队中',
+  running: '运行中',
+  awaiting_login: '等待登录',
+  pausing: '暂停中',
+  paused: '已暂停',
+  stopping: '停止中',
+  stopped: '已停止',
+  completed: '已完成',
+  failed: '失败',
+  interrupted: '已中断',
+}
+const actions: Record<string, [string, string[]]> = {
+  start: ['开始', ['draft']],
+  run: ['运行新一轮', ['stopped', 'failed', 'interrupted', 'completed', 'paused']],
+  pause: ['暂停', ['queued', 'running', 'awaiting_login']],
+  resume: ['继续', ['paused', 'stopped', 'interrupted', 'awaiting_login']],
+  stop: [
+    '停止',
+    [
+      'draft',
+      'queued',
+      'running',
+      'awaiting_login',
+      'pausing',
+      'paused',
+      'interrupted',
+      'failed',
+      'completed',
+    ],
+  ],
+  retry: ['重试', ['failed', 'interrupted']],
+  reset: [
+    '从头开始',
+    ['stopped', 'failed', 'interrupted', 'completed', 'paused'],
+  ],
+}
+type Action = Parameters<typeof taskApi.action>[1]
+const navigation = [
+  {
+    name: '任务管理',
+    icon: LayoutDashboard,
+    subtitle: '配置采集目标，跟进任务进度与结果。',
+  },
+  {
+    name: '数据管理',
+    icon: Database,
+    subtitle: '按任务检索内容与评论，预览并导出采集结果。',
+  },
+  {
+    name: '账号中心',
+    icon: Users,
+    subtitle: '管理平台账号、独立登录会话与验证状态。',
+  },
+  {
+    name: '代理池中心',
+    icon: Waypoints,
+    subtitle: '维护代理端点，查看连接健康状态。',
+  },
+]
+interface Log {
+  id: number
+  level: string
+  created_at: string
+  message: string
+}
+function QR({ task, shard }: { task: string; shard: string }) {
+  const url = `/tasks/${task}/qrcode`
+  const result = useQuery({
+    queryKey: ['qr', task, shard],
+    queryFn: async ({ signal }) =>
+      (await api.get(url + '/status', { params: { shard_id: shard }, signal }))
+        .data,
+    refetchInterval: 2000,
+  })
+  return result.data?.ready ? (
+    <figure className="qr-code">
+      <img
+        width="180"
+        height="180"
+        src={
+          '/api' + url + '?shard_id=' + shard + '&v=' + result.data.updated_at
+        }
+        alt="平台登录二维码"
+      />
+      <figcaption>用平台 App 扫码，并在手机上确认登录。</figcaption>
+    </figure>
+  ) : (
+    <small>{result.isError ? '二维码状态读取失败，正在重试…' : '正在获取平台二维码…'}</small>
+  )
+}
+function Detail({
+  id,
+  accounts,
+  viewResults,
+  openTask,
+  onDelete,
+  onEdit,
+}: {
+  id: string
+  accounts: AccountRecord[]
+  viewResults: (t: TaskRecord) => void
+  openTask: (id: string) => void
+  onDelete: (t: TaskRecord) => void
+  onEdit: (t: TaskRecord) => void
+}) {
+  const client = useQueryClient()
+  const [reset, setReset] = useState(false)
+  const [loginShard, setLoginShard] = useState<string | null>(null)
+  const [verificationShard, setVerificationShard] = useState<string | null>(null)
+  const shownVerification = useRef(new Set<string>())
+  const task = useQuery({
+    queryKey: ['task', id],
+    queryFn: async ({ signal }) =>
+      (await api.get<TaskRecord>('/tasks/' + id, { signal })).data,
+    refetchInterval: 5000,
+  })
+  const logs = useQuery({
+    queryKey: ['logs', id],
+    queryFn: async ({ signal }) =>
+      (
+        await api.get<Log[]>(`/tasks/${id}/logs`, {
+          params: { limit: 300 },
+          signal,
+        })
+      ).data,
+    refetchInterval: 8000,
+  })
+  useEffect(() => {
+    const ws = new WebSocket(
+      `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/tasks/${id}`,
+    )
+    let active = true
+    ws.onmessage = (event) => {
+      if (!active) return
+      const msg = JSON.parse(event.data)
+      if (msg.type !== 'snapshot') return
+      client.setQueryData(['task', id], msg.task)
+      if (msg.logs?.length)
+        client.setQueryData<Log[]>(['logs', id], (old) =>
+          Array.from(
+            new Map(
+              [...(old || []), ...msg.logs].map((l: Log) => [l.id, l]),
+            ).values(),
+          )
+            .sort((a, b) => a.id - b.id)
+            .slice(-300),
+        )
+    }
+    return () => {
+      active = false
+      ws.close()
+    }
+  }, [id, client])
+  const change = useMutation({
+    mutationFn: (action: Action) => taskApi.action(id, action),
+    onSuccess: (r) => {
+      setReset(false)
+      client.setQueryData(['task', id], r.data)
+      void client.invalidateQueries({ queryKey: ['board'] })
+    },
+  })
+  const login = useMutation({
+    mutationFn: (shard: TaskRecord['shards'][number]) =>
+      task.data?.platform === 'xhs' && task.data?.purpose === 'crawl'
+        ? api.post<TaskRecord>(`/tasks/${id}/shards/${shard.shard_id}/reauth`)
+        : accountApi.login(shard.account_id!),
+    onSuccess: (r) => {
+      if (r.data.task_id !== id) {
+        openTask(r.data.task_id)
+        return
+      }
+      client.setQueryData(['task', id], r.data)
+      void client.invalidateQueries({ queryKey: ['board'] })
+      void client.invalidateQueries({ queryKey: ['accounts'] })
+    },
+  })
+  const verification = useMutation({
+    mutationFn: (shardId: string) => api.post<TaskRecord>(`/tasks/${id}/shards/${shardId}/verification`),
+    onSuccess: (r) => {
+      client.setQueryData(['task', id], r.data)
+      void client.invalidateQueries({ queryKey: ['board'] })
+    },
+  })
+  const openVerification = (shardId: string) => {
+    setLoginShard(null)
+    setVerificationShard(shardId)
+    const shard = task.data?.shards.find((s) => s.shard_id === shardId)
+    if (!liveVerificationPhases.includes(shard?.verification?.phase || '')) verification.mutate(shardId)
+  }
+  useEffect(() => {
+    const pending = task.data?.shards.find((s) => ['awaiting_human', 'awaiting_access', 'ready'].includes(s.verification?.phase || ''))
+    const event = pending?.verification?.event_id || pending?.verification?.session_id
+    if (pending && event && !shownVerification.current.has(event)) {
+      shownVerification.current.add(event)
+      setVerificationShard(pending.shard_id)
+    }
+  }, [task.data])
+  if (!task.data)
+    return (
+      <p className="empty">
+        {task.error ? errorText(task.error) : '正在读取任务…'}
+      </p>
+    )
+  const t = task.data,
+    live = t.shards.some((s) => s.worker_id)
+  const authShard = t.shards.find((s) => s.shard_id === loginShard)
+  const browserShard = t.shards.find((s) => s.shard_id === verificationShard)
+  const executed = t.shards.filter((s) => s.attempts > 0).length
+  const quotaSkipped = t.shards.filter((s) => s.skip_reason === 'content_limit').length
+  const sharedAccount = t.account_ids.length === 1
+    ? accounts.find((a) => a.account_id === t.account_ids[0])?.name || '任务所选账号'
+    : null
+  return (
+    <div className="task-detail">
+      {browserShard && (
+        <BrowserVerification task={t} shard={browserShard} preparing={verification.isPending}
+          openingError={verification.error ? errorText(verification.error) : ''}
+          onClose={() => setVerificationShard(null)} />
+      )}
+      {authShard && (
+        <Modal title={authShard.reauth_verified_at ? '登录与采集状态' : '重新扫码登录'} onClose={() => setLoginShard(null)}>
+          <p>{accounts.find((a) => a.account_id === authShard.account_id)?.name || '当前任务账号'}</p>
+          {login.error ? (
+            <p role="alert">{errorText(login.error)}</p>
+          ) : login.isPending || authShard.status === 'queued' ? (
+            <p>正在准备登录会话，二维码将在这里显示。</p>
+          ) : authShard.reauth_requested && authShard.worker_id ? (
+            <>
+              <QR task={id} shard={authShard.shard_id} />
+              <p>在手机上确认登录后，当前任务会自动继续采集。</p>
+            </>
+          ) : !authShard.reauth_requested && ['running', 'completed'].includes(authShard.status) ? (
+            <p role="status">登录已验证，任务已继续采集。</p>
+          ) : (
+            <>
+              {authShard.reauth_verified_at && (
+                <p role="status">扫码登录已确认。后续采集已中断，请处理下方平台提示。</p>
+              )}
+              <p role="alert">{authShard.last_error || t.last_error || '登录会话已结束，可重新扫码。'}</p>
+              {t.status === 'failed' && (
+                <button onClick={() => change.mutate('retry')} disabled={change.isPending || live}>处理完成后重试</button>
+              )}
+              {t.platform === 'xhs' && ['failed', 'awaiting_login'].includes(t.status) && !live && (
+                <button onClick={() => openVerification(authShard.shard_id)}>打开安全验证</button>
+              )}
+              {change.error && <p role="alert">{errorText(change.error)}</p>}
+              {t.status === 'awaiting_login' && (
+                <button onClick={() => login.mutate(authShard)} disabled={login.isPending}>重新获取二维码</button>
+              )}
+            </>
+          )}
+        </Modal>
+      )}
+      <div className="task-heading">
+        <div>
+          <h2>{t.name}</h2>
+          <small>{t.task_id}</small>
+        </div>
+        <span className={'state ' + t.status}>{verificationLabels[t.shards.find((s) => s.verification?.requested || s.verification?.phase === 'cooling_down')?.verification?.phase || ''] || labels[t.status]}</span>
+      </div>
+      <div className="metrics detail-metrics">
+        {[
+          ['已采集内容', `${t.content_count.toLocaleString()} 条`],
+          ['已采集评论', `${t.comment_count.toLocaleString()} 条`],
+          [
+            '累计数据量',
+            `${(t.content_count + t.comment_count).toLocaleString()} 条`,
+          ],
+          [
+            '当前保留数据',
+            `${(t.stored_content_count + t.stored_comment_count).toLocaleString()} 条`,
+          ],
+        ].map(([k, v]) => (
+          <div key={k}>
+            <span>{k}</span>
+            <b>{v}</b>
+          </div>
+        ))}
+      </div>
+      <p className="muted collection-summary">
+        当前保留 {t.stored_content_count.toLocaleString()} 条内容、
+        {t.stored_comment_count.toLocaleString()} 条评论。 内容上限{' '}
+        {t.total_quota ?? '不限'}，评论上限 {t.total_comment_quota ?? '不限'}。
+        累计采集量按任务去重统计，删除记录后仍计入已使用配额。
+      </p>
+      {t.risk_blocked && <p className="notice" role="alert">账号风险待处理 · {t.risk_events.map(event => event.reason).join(' · ')}</p>}
+      <div className="task-actions">
+        <SwitchAccount task={t} />
+        {t.purpose === 'crawl' && (
+          <button
+            disabled={!canDelete(t) || change.isPending}
+            title={
+              !canDelete(t)
+                ? '暂停或停止任务并等待分片退出后可编辑'
+                : '编辑任务配置'
+            }
+            onClick={() => onEdit(t)}
+          >
+            <Pencil size={15} />
+            编辑配置
+          </button>
+        )}
+        {Object.entries(actions)
+          .filter(
+            ([a, [, states]]) =>
+              states.includes(t.status) &&
+              !(live && ['retry', 'reset', 'resume', 'run'].includes(a)) &&
+              !(a === 'stop' && t.status === 'completed' && !t.next_run_at) &&
+              !(a === 'run' && t.purpose !== 'crawl'),
+          )
+          .map(([a, [label]]) => (
+            <button
+              className={['start', 'resume'].includes(a) ? 'primary' : ''}
+              key={a}
+              disabled={change.isPending || (t.risk_blocked && ['start', 'resume', 'retry', 'run', 'reset'].includes(a))}
+              onClick={() =>
+                a === 'reset' ? setReset(true) : change.mutate(a as Action)
+              }
+            >
+              {label}
+            </button>
+          ))}
+        {t.purpose === 'crawl' && (
+          <button onClick={() => viewResults(t)}>
+            <Database size={15} />
+            查看任务数据
+          </button>
+        )}
+        <button
+          className="danger-text"
+          disabled={!canDelete(t)}
+          onClick={() => onDelete(t)}
+        >
+          <Trash2 size={15} />
+          删除任务
+        </button>
+      </div>
+      {(change.error || login.error) && (
+        <p role="alert">{errorText(change.error || login.error)}</p>
+      )}
+      {login.isSuccess && t.status === 'queued' && (
+        <p className="notice">正在准备登录会话，Worker 就绪后将在下方显示二维码。</p>
+      )}
+      {t.last_error && <p role="alert">{t.last_error}</p>}
+      <details className="config-summary">
+        <summary>任务配置</summary>
+        <dl>
+          <div>
+            <dt>目标</dt>
+            <dd>{t.targets.join('、')}</dd>
+          </div>
+          <div>
+            <dt>搜索关键词组合</dt>
+            <dd>
+              {t.filters.keyword_groups
+                ? keywordExpression(
+                    t.filters.keyword_groups as KeywordGroup[],
+                    String(t.filters.keyword_operator || 'any'),
+                  )
+                : t.filters.keyword_operator === 'all'
+                  ? 'AND · 合并关键词搜索'
+                  : t.filters.keyword_operator === 'any'
+                    ? 'OR · 分别搜索各关键词'
+                    : '平台相关性'}
+              <small>关键词组合用于平台搜索，平台决定匹配与返回范围。</small>
+            </dd>
+          </div>
+          <div>
+            <dt>发布时间</dt>
+            <dd>
+              {t.filters.published_within
+                ? publishWindows[String(t.filters.published_within)]
+                : t.filters.date_from || t.filters.date_to
+                  ? `${String(t.filters.date_from || '不限')} 至 ${String(t.filters.date_to || '不限')}`
+                  : publishWindows[String(t.filters.time_range)] || '不限时间'}
+              {!!t.filters.published_within && t.started_at && (
+                <small>
+                  第 {t.run_number} 轮启动时间{' '}
+                  {new Date(t.started_at).toLocaleString('zh-CN', {
+                    hour12: false,
+                    timeZone: 'Asia/Shanghai',
+                  })}
+                  <br />
+                  当轮范围{' '}
+                  {new Date(new Date(t.started_at).getTime() - Number(t.filters.published_within) * 86400000).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}
+                  {' 至 '}{new Date(t.started_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}
+                </small>
+              )}
+              {!!t.filters.published_within && <small>每轮按实际启动时间更新范围</small>}
+            </dd>
+          </div>
+          <div>
+            <dt>运行计划</dt>
+            <dd>
+              {t.schedule_interval_minutes ? `每 ${t.schedule_interval_minutes} 分钟` : '手动运行'}
+              {!!t.schedule_interval_minutes && <small>
+                {t.next_run_at
+                  ? ['failed', 'awaiting_login', 'interrupted'].includes(t.status)
+                    ? '等待处理当前任务后继续定时运行'
+                    : `下轮计划 ${new Date(t.next_run_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}，当前轮完成后执行`
+                  : '定时运行待启动'}
+              </small>}
+            </dd>
+          </div>
+          <div>
+            <dt>城市 / 地点</dt>
+            <dd>{String(t.filters.city || '不限')}</dd>
+          </div>
+          <div>
+            <dt>恢复策略</dt>
+            <dd>{t.recovery_policy === 'auto' ? '自动恢复' : '手动恢复'}</dd>
+          </div>
+        </dl>
+      </details>
+      <div className="task-heading">
+        <h3>分片采集统计</h3>
+        <small>已执行 {executed} / {t.shards.length} 个分片</small>
+      </div>
+      {sharedAccount && (
+        <p className="muted shard-account">
+          全部分片共用「{sharedAccount}」，依次执行并复用登录态。
+        </p>
+      )}
+      {quotaSkipped > 0 && (
+        <p className="notice shard-quota-notice">
+          任务已达到 {t.total_quota} 条内容上限，{quotaSkipped} 个分片尚未执行，因额度用尽已跳过。
+        </p>
+      )}
+      <p className="muted shard-statistics-note">
+        按任务内首次采集的分片归属统计，同一内容或评论只计入一个分片。下表统计当前保留数据，删除记录后相应减少。
+      </p>
+      <div className="shard-table-scroll">
+        <table className="shard-table">
+          <thead>
+            <tr>
+              <th scope="col">关键词 / 目标</th>
+              <th scope="col">执行情况</th>
+              <th scope="col" className="shard-count">去重内容</th>
+              <th scope="col" className="shard-count">去重评论</th>
+              <th scope="col">采集账号</th>
+            </tr>
+          </thead>
+          <tbody>
+            {t.shards.map((s) => (
+              <tr key={s.shard_id}>
+                <th scope="row">{s.target}</th>
+                <td>
+                  <span className={'state ' + s.status}>
+                    {verificationLabels[s.verification?.phase || ''] || (s.status === 'skipped' ? '未执行' : labels[s.status] || s.status)}
+                  </span>
+                  {s.skip_reason ? (
+                    <small>{s.skip_reason === 'content_limit' ? '任务已达内容上限' : '无执行记录'}</small>
+                  ) : s.attempts > 0 ? (
+                    <small>第 {s.current_page} 页 · 执行 {s.attempts} 次</small>
+                  ) : (
+                    <small>尚未执行</small>
+                  )}
+                  {s.last_error && <small className="danger-text">{s.last_error}</small>}
+                </td>
+                <td className="shard-count">{s.stored_content_count.toLocaleString()}</td>
+                <td className="shard-count">{s.stored_comment_count.toLocaleString()}</td>
+                <td>
+                  {s.account_id
+                    ? accounts.find((a) => a.account_id === s.account_id)?.name || '已分配账号'
+                    : sharedAccount ? '共用任务账号' : '使用任务账号池'}
+                  {s.reauth_verified_at && (
+                    <small>上次扫码确认 {new Date(s.reauth_verified_at).toLocaleString('zh-CN', { hour12: false })}</small>
+                  )}
+                  {['xhs', 'dy', 'wb'].includes(t.platform) && t.purpose === 'crawl' && s.account_id && (
+                    ['queued', ...liveVerificationPhases].includes(s.verification?.phase || '') ||
+                    (t.platform === 'xhs' && !live && !t.risk_blocked && ['failed', 'paused', 'awaiting_login'].includes(s.status))
+                  ) && <button disabled={verification.isPending} onClick={() => openVerification(s.shard_id)}>打开安全验证</button>}
+                  {s.status === 'awaiting_login' && !liveVerificationPhases.includes(s.verification?.phase || '') &&
+                    (s.worker_id ? (
+                      <QR task={id} shard={s.shard_id} />
+                    ) : (
+                      s.account_id && (
+                        <button
+                          disabled={login.isPending}
+                          onClick={() => {
+                            if (t.platform === 'xhs' && t.purpose === 'crawl') setLoginShard(s.shard_id)
+                            login.mutate(s)
+                          }}
+                        >
+                          重新扫码并继续
+                        </button>
+                      )
+                    ))}
+                </td>
+              </tr>
+            ))}
+            {(t.unassigned_stored_content_count > 0 || t.unassigned_stored_comment_count > 0) && (
+              <tr>
+                <th scope="row">历史配置或未归属分片</th>
+                <td><small>保留原有数据归属</small></td>
+                <td className="shard-count">{t.unassigned_stored_content_count.toLocaleString()}</td>
+                <td className="shard-count">{t.unassigned_stored_comment_count.toLocaleString()}</td>
+                <td>—</td>
+              </tr>
+            )}
+          </tbody>
+          <tfoot>
+            <tr>
+              <th scope="row" colSpan={2}>当前保留合计</th>
+              <td className="shard-count">{t.stored_content_count.toLocaleString()}</td>
+              <td className="shard-count">{t.stored_comment_count.toLocaleString()}</td>
+              <td />
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div className="task-heading">
+        <h3>运行日志</h3>
+        <small>最近 300 条 · 实时更新</small>
+      </div>
+      {logs.error && <p role="alert">{errorText(logs.error)}</p>}
+      <div className="task-log">
+        {logs.data?.map((l) => (
+          <p key={l.id} className={l.level}>
+            <time>{new Date(l.created_at).toLocaleTimeString()}</time>
+            <span>{l.message}</span>
+          </p>
+        ))}
+        {!logs.data?.length && '暂无日志'}
+      </div>
+      {reset && (
+        <Modal title="从头开始" onClose={() => setReset(false)}>
+          <p>
+            将清空本任务的进度和数据关联，返回草稿。历史平台记录可在全部数据中查询。
+          </p>
+          <footer className="form-footer">
+            <button onClick={() => setReset(false)}>取消</button>
+            <button
+              className="primary"
+              disabled={change.isPending}
+              onClick={() => change.mutate('reset')}
+            >
+              确认重置
+            </button>
+          </footer>
+          {change.error && <p role="alert">{errorText(change.error)}</p>}
+        </Modal>
+      )}
+    </div>
+  )
+}
+export function TaskDashboard({
+  onShowDisclaimer,
+}: {
+  onShowDisclaimer: () => void
+}) {
+  const client = useQueryClient()
+  const [showWorkers, setShowWorkers] = useState(false)
+  const [tab, setTab] = useState(0),
+    [creating, setCreating] = useState(false),
+    [selected, setSelected] = useState(''),
+    [offset, setOffset] = useState(0)
+  const [status, setStatus] = useState(''),
+    [platform, setPlatform] = useState(''),
+    [keyword, setKeyword] = useState('')
+  const [resultTask, setResultTask] = useState<TaskRecord>(),
+    [deleting, setDeleting] = useState<TaskRecord>()
+  const [editing, setEditing] = useState<TaskRecord>()
+  const tasks = useQuery({
+    queryKey: ['board', offset, status, platform, keyword],
+    queryFn: async () =>
+      (
+        await taskApi.list({
+          limit: 20,
+          offset,
+          status: status || undefined,
+          platform: platform || undefined,
+          keyword: keyword || undefined,
+        })
+      ).data,
+    refetchInterval: 5000,
+  })
+  const overview = useQuery({
+    queryKey: ['overview'],
+    queryFn: async () =>
+      (
+        await api.get<{
+          total: number
+          running: number
+          completed: number
+          attention: number
+        }>('/tasks/summary')
+      ).data,
+    refetchInterval: 5000,
+  })
+  const health = useQuery({
+    queryKey: ['health'],
+    queryFn: async () => (await api.get('/health')).data,
+    refetchInterval: 15000,
+  })
+  const accounts = useQuery({
+    queryKey: ['accounts'],
+    queryFn: async () => (await accountApi.list()).data,
+    refetchInterval: 8000,
+  })
+  const pools = useQuery({
+    queryKey: ['pools'],
+    queryFn: async () => (await proxyPoolApi.list()).data,
+    refetchInterval: 10000,
+  })
+  const caps = useQuery({
+    queryKey: ['capabilities'],
+    queryFn: async () => (await taskApi.capabilities()).data,
+    staleTime: Infinity,
+  })
+  const list = tasks.data?.items || [],
+    accountList = accounts.data || [],
+    poolList = pools.data || [],
+    platforms = caps.data || []
+  function openTask(id: string) {
+    setEditing(undefined)
+    setTab(0)
+    setSelected(id)
+    setCreating(false)
+    void client.invalidateQueries({ queryKey: ['board'] })
+    void client.invalidateQueries({ queryKey: ['accounts'] })
+  }
+  function viewResults(t: TaskRecord) {
+    setResultTask(t)
+    setSelected('')
+    setTab(1)
+  }
+  const error =
+    tasks.error || accounts.error || pools.error || caps.error || overview.error
+  return (
+    <div className="admin-shell admin-ui">
+      <aside className="admin-sidebar">
+        <a
+          className="brand"
+          href="#"
+          onClick={(e) => {
+            e.preventDefault()
+            setTab(0)
+          }}
+        >
+          <span className="brand-mark">
+            <Waypoints size={25} />
+          </span>
+          <span>
+            MediaCrawler<small>采集管理平台</small>
+          </span>
+        </a>
+        <div className="nav-label">工作空间</div>
+        <nav aria-label="主导航">
+          {navigation.map((n, i) => (
+            <button
+              key={n.name}
+              aria-current={i === tab ? 'page' : undefined}
+              onClick={() => {
+                setTab(i)
+                if (i === 1) setResultTask(undefined)
+              }}
+            >
+              <n.icon size={19} />
+              {n.name}
+              {i === 0 && overview.data && (
+                <span className="nav-count">{overview.data.total}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div>
+            <Server size={17} />
+            <span>
+              运行环境
+              <small>
+                {health.data?.database === 'mysql'
+                  ? 'MySQL · ECS'
+                  : '本地开发环境'}
+              </small>
+            </span>
+          </div>
+          <button onClick={onShowDisclaimer}>
+            <ShieldCheck size={16} />
+            使用许可
+          </button>
+        </div>
+      </aside>
+      <div className="admin-workspace">
+        <header className="admin-topbar">
+          <div>
+            工作空间 <ChevronRight size={14} />
+            <strong>{navigation[tab].name}</strong>
+          </div>
+          <button
+            className={
+              'connection ' +
+              (health.isError || health.data?.workers === 0 ? 'offline' : '')
+            }
+            aria-haspopup="dialog"
+            onClick={() => setShowWorkers(true)}
+            title="查看 Worker 详情与操作"
+          >
+            <i />
+            {health.isError
+              ? '连接异常'
+              : health.data
+                ? `${health.data.workers} 个 Worker 在线`
+                : '正在连接'}
+            <ChevronRight size={14} />
+          </button>
+        </header>
+        <main className="admin-main">
+          <div className="page-heading">
+            <div>
+              <h1>{navigation[tab].name}</h1>
+              <p>{navigation[tab].subtitle}</p>
+            </div>
+            {tab === 0 && (
+              <button
+                className="primary"
+                disabled={!platforms.length}
+                onClick={() => setCreating(true)}
+              >
+                <Plus size={18} />
+                新建任务
+              </button>
+            )}
+          </div>
+          {error && (
+            <p role="alert">
+              {errorText(error)}{' '}
+              <button onClick={() => void client.invalidateQueries()}>
+                重试
+              </button>
+            </p>
+          )}
+          {tab === 0 && (
+            <>
+              <div className="metrics overview">
+                {[
+                  { title: '全部任务', key: 'total', icon: ListChecks },
+                  { title: '运行与排队', key: 'running', icon: Activity },
+                  { title: '已完成', key: 'completed', icon: CheckCircle2 },
+                  { title: '待处理', key: 'attention', icon: ShieldCheck },
+                ].map((metric, i) => (
+                  <div key={metric.key}>
+                    <span>
+                      {metric.title}
+                      <metric.icon size={19} />
+                    </span>
+                    <b>
+                      {overview.data
+                        ? overview.data[
+                            metric.key as keyof typeof overview.data
+                          ]
+                        : '—'}
+                    </b>
+                    <small>
+                      {
+                        [
+                          '包含采集与账号验证任务',
+                          '正在采集或等待 Worker',
+                          '达到配额或完成全部目标',
+                          '登录、失败或中断待处理',
+                        ][i]
+                      }
+                    </small>
+                  </div>
+                ))}
+              </div>
+              <section className="task-panel task-table-panel">
+                <div className="table-toolbar">
+                  <div className="search-input">
+                    <Search size={17} />
+                    <input
+                      aria-label="搜索任务"
+                      placeholder="搜索任务名称"
+                      value={keyword}
+                      onChange={(e) => {
+                        setKeyword(e.target.value)
+                        setOffset(0)
+                      }}
+                    />
+                  </div>
+                  <select
+                    aria-label="筛选平台"
+                    value={platform}
+                    onChange={(e) => {
+                      setPlatform(e.target.value)
+                      setOffset(0)
+                    }}
+                  >
+                    <option value="">全部平台</option>
+                    {platforms.map((c) => (
+                      <option key={c.platform} value={c.platform}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="筛选状态"
+                    value={status}
+                    onChange={(e) => {
+                      setStatus(e.target.value)
+                      setOffset(0)
+                    }}
+                  >
+                    <option value="">全部状态</option>
+                    {Object.entries(labels).map(([v, l]) => (
+                      <option key={v} value={v}>
+                        {l}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="icon-button"
+                    aria-label="刷新任务"
+                    onClick={() => {
+                      void tasks.refetch()
+                      void overview.refetch()
+                    }}
+                  >
+                    <RefreshCw size={17} />
+                  </button>
+                </div>
+                <div className="table-scroll">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>任务名称 / 目标</th>
+                        <th>平台 / 类型</th>
+                        <th>状态</th>
+                        <th>已采集内容</th>
+                        <th>已采集评论</th>
+                        <th>数据量</th>
+                        <th>最近更新</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {list.map((t) => (
+                        <tr key={t.task_id}>
+                          <td>
+                            <button
+                              className="text-button task-name"
+                              onClick={() => setSelected(t.task_id)}
+                            >
+                              {t.name}
+                            </button>
+                            <small
+                              className="cell-secondary"
+                              title={t.last_error || t.targets.join('、')}
+                            >
+                              {t.last_error ||
+                                t.current_target ||
+                                t.targets.join('、')}
+                            </small>
+                          </td>
+                          <td>
+                            {platforms.find((c) => c.platform === t.platform)
+                              ?.label || t.platform}
+                            <small className="cell-secondary">
+                              {t.purpose === 'crawl'
+                                ? modeLabels[t.crawler_type]
+                                : '账号验证'}
+                            </small>
+                          </td>
+                          <td>
+                            <span className={'state ' + t.status}>
+                              {verificationLabels[t.shards.find((s) => s.verification?.requested || s.verification?.phase === 'cooling_down')?.verification?.phase || ''] || labels[t.status]}
+                            </span>
+                          </td>
+                          <td>
+                            <div className="progress-label">
+                              {t.content_count}
+                              <small>/ {t.total_quota ?? '不限'}</small>
+                            </div>
+                            {t.total_quota != null && (
+                              <div className="progress-track">
+                                <span
+                                  style={{
+                                    width: `${Math.min(100, (t.content_count / t.total_quota) * 100)}%`,
+                                  }}
+                                />
+                              </div>
+                            )}
+                            <small className="cell-secondary">
+                              已执行{' '}
+                              {
+                                t.shards.filter((s) => s.attempts > 0)
+                                  .length
+                              }
+                              /{t.shards.length} 分片
+                              {t.shards.some((s) => s.status === 'skipped') && (
+                                <> · 跳过 {t.shards.filter((s) => s.status === 'skipped').length}</>
+                              )}
+                              {' '}· 重试 {t.retry_count}
+                            </small>
+                          </td>
+                          <td className="number-cell">
+                            {t.comment_count.toLocaleString()}
+                          </td>
+                          <td>
+                            <button
+                              className="text-button"
+                              onClick={() => viewResults(t)}
+                            >
+                              {(
+                                t.content_count + t.comment_count
+                              ).toLocaleString()}{' '}
+                              条
+                            </button>
+                            <small className="cell-secondary">
+                              当前保留{' '}
+                              {(
+                                t.stored_content_count + t.stored_comment_count
+                              ).toLocaleString()}{' '}
+                              条
+                            </small>
+                          </td>
+                          <td>
+                            <small>
+                              {new Date(t.updated_at).toLocaleDateString(
+                                'zh-CN',
+                              )}
+                            </small>
+                            <small className="cell-secondary">
+                              {new Date(t.updated_at).toLocaleTimeString(
+                                'zh-CN',
+                              )}
+                            </small>
+                          </td>
+                          <td>
+                            <div className="row-actions">
+                              <SwitchAccount task={t} />
+                              <button
+                                className="text-button"
+                                onClick={() => setSelected(t.task_id)}
+                              >
+                                管理
+                                <ArrowUpRight size={13} />
+                              </button>
+                              {t.purpose === 'crawl' && (
+                                <button
+                                  className="text-button"
+                                  onClick={() => viewResults(t)}
+                                >
+                                  数据
+                                </button>
+                              )}
+                              <button
+                                className="icon-button danger-text"
+                                aria-label={'删除任务 ' + t.name}
+                                title={
+                                  canDelete(t) ? '删除任务' : '请先停止任务'
+                                }
+                                disabled={!canDelete(t)}
+                                onClick={() => setDeleting(t)}
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {!list.length && (
+                  <div className="empty">
+                    <ListChecks size={32} />
+                    <h3>
+                      {tasks.isLoading ? '正在加载任务' : '暂无符合条件的任务'}
+                    </h3>
+                    <p>可调整筛选条件，或创建新的采集任务。</p>
+                  </div>
+                )}
+                <footer className="pagination">
+                  <span>共 {tasks.data?.total || 0} 个任务</span>
+                  <div>
+                    <button
+                      aria-label="上一页"
+                      disabled={!offset}
+                      onClick={() => setOffset(Math.max(0, offset - 20))}
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                    <span>
+                      {offset / 20 + 1} /{' '}
+                      {Math.max(1, Math.ceil((tasks.data?.total || 0) / 20))}
+                    </span>
+                    <button
+                      aria-label="下一页"
+                      disabled={offset + 20 >= (tasks.data?.total || 0)}
+                      onClick={() => setOffset(offset + 20)}
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  </div>
+                </footer>
+              </section>
+            </>
+          )}
+          {tab === 1 && (
+            <Suspense fallback={<div className="empty">正在加载数据管理…</div>}>
+              <Results
+                key={resultTask?.task_id || 'all'}
+                tasks={list}
+                accounts={accountList}
+                caps={platforms}
+                initialTask={resultTask}
+              />
+            </Suspense>
+          )}
+          {tab === 2 && (
+            <Accounts
+              accounts={accountList}
+              caps={platforms}
+              openTask={openTask}
+            />
+          )}
+          {tab === 3 && <Pools pools={poolList} />}
+        </main>
+      </div>
+      {showWorkers && (
+        <Workers
+          onClose={() => setShowWorkers(false)}
+          openTask={(id) => {
+            setShowWorkers(false)
+            openTask(id)
+          }}
+        />
+      )}
+      {(creating || editing) && (
+        <Modal
+          title={editing ? '编辑采集任务' : '新建采集任务'}
+          wide
+          onClose={() => {
+            setCreating(false)
+            setEditing(undefined)
+          }}
+        >
+          <TaskForm
+            key={editing?.task_id || 'new'}
+            initial={editing}
+            caps={platforms}
+            accounts={accountList}
+            pools={poolList}
+            onSave={openTask}
+            onClose={() => {
+              setCreating(false)
+              setEditing(undefined)
+            }}
+          />
+        </Modal>
+      )}
+      {selected && (
+        <Modal title="任务详情" wide onClose={() => setSelected('')}>
+          <Detail
+            key={selected}
+            id={selected}
+            accounts={accountList}
+            viewResults={viewResults}
+            openTask={openTask}
+            onEdit={(t) => {
+              setSelected('')
+              setEditing(t)
+            }}
+            onDelete={(t) => {
+              setSelected('')
+              setDeleting(t)
+            }}
+          />
+        </Modal>
+      )}
+      {deleting && (
+        <DeleteTask
+          task={deleting}
+          onClose={() => setDeleting(undefined)}
+          onDone={() => {
+            setDeleting(undefined)
+            setSelected('')
+          }}
+        />
+      )}
+    </div>
+  )
+}

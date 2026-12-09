@@ -25,6 +25,7 @@
 from typing import List
 
 import config
+from config.regions import note_region
 from var import source_keyword_var
 from tools.user_hash import anonymize_user_id, mask_nickname
 
@@ -78,6 +79,7 @@ async def update_bilibili_video(video_item: Dict):
         "source_keyword": source_keyword_var.get(),
     }
     utils.logger.info(f"[store.bilibili.update_bilibili_video] bilibili video id:{video_id}, title:{save_content_item.get('title')}")
+    save_content_item.update(note_region(save_content_item))
     await BiliStoreFactory.create_store().store_content(content_item=save_content_item)
 
 
@@ -112,6 +114,7 @@ async def update_bilibili_video_comment(video_id: str, comment_item: Dict):
         "last_modify_ts": utils.get_current_timestamp(),
     }
     utils.logger.info(f"[store.bilibili.update_bilibili_video_comment] Bilibili video comment: {comment_id}, content: {save_comment_item.get('content')}")
+    save_comment_item.update(note_region(save_comment_item))
     await BiliStoreFactory.create_store().store_comment(comment_item=save_comment_item)
 
 
@@ -170,4 +173,5 @@ async def update_bilibili_creator_dynamic(creator_info: Dict, dynamic_info: Dict
         "last_modify_ts": utils.get_current_timestamp(),
     }
 
+    save_dynamic_item.update(note_region(save_dynamic_item))
     await BiliStoreFactory.create_store().store_dynamic(dynamic_item=save_dynamic_item)

@@ -1,14 +1,15 @@
 import type { ComponentType, ReactNode, KeyboardEvent } from 'react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Database, Globe, Image as ImageIcon, KeyRound, MessageSquare, Play, Square, X } from 'lucide-react'
+import { Database, Globe, Image as ImageIcon, KeyRound, MessageSquare, Play, QrCode, Square, X } from 'lucide-react'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Button } from '@/components/ui/button'
 import { useCrawlerStore } from '@/store/crawlerStore'
-import { usePlatforms, useConfigOptions, useStartCrawler, useStopCrawler } from '@/hooks/useCrawler'
+import { usePlatforms, useConfigOptions, useCrawlerQrCode, useStartCrawler, useStopCrawler } from '@/hooks/useCrawler'
+import { crawlerApi } from '@/lib/api'
 import { ParsedIdList } from './ParsedIdList'
 
 type SectionProps = {
@@ -145,6 +146,7 @@ export function CrawlerConfigPanel() {
   const isDisabled = status === 'running' || status === 'stopping'
   const isRunning = status === 'running'
   const isBusy = isStarting || isStopping || status === 'stopping'
+  const { data: qrCodeStatus } = useCrawlerQrCode(isRunning && config.login_type === 'qrcode')
 
   const handleStart = () => {
     startCrawler(config)
@@ -314,6 +316,34 @@ export function CrawlerConfigPanel() {
           {config.login_type === 'cookie' && (config.platform === 'xhs' || config.platform === 'dy') ? (
             <div className="rounded-lg border border-cyber-neon-orange/30 bg-cyber-neon-orange/5 p-3 text-[11px] leading-snug text-cyber-neon-orange font-mono">
               {t('warning.cookieSlider')}
+            </div>
+          ) : null}
+
+          {config.login_type === 'qrcode' ? (
+            <div className="rounded-lg border border-cyber-neon-cyan/30 bg-cyber-neon-cyan/5 p-3 space-y-3">
+              <div className="flex items-start gap-2">
+                <QrCode className="h-4 w-4 mt-0.5 text-cyber-neon-cyan flex-shrink-0" />
+                <div className="space-y-1">
+                  <p className="text-xs text-cyber-neon-cyan font-mono font-semibold">
+                    {t('qrcode.title')}
+                  </p>
+                  <p className="text-[10px] text-cyber-text-secondary leading-snug">
+                    {isRunning
+                      ? qrCodeStatus?.ready
+                        ? t('qrcode.readyHint')
+                        : t('qrcode.waiting')
+                      : t('qrcode.startHint')}
+                  </p>
+                </div>
+              </div>
+
+              {isRunning && qrCodeStatus?.ready && qrCodeStatus.updated_at ? (
+                <img
+                  src={crawlerApi.getQrCodeUrl(qrCodeStatus.updated_at)}
+                  alt={t('qrcode.alt')}
+                  className="mx-auto w-full max-w-[220px] rounded-md bg-white p-2"
+                />
+              ) : null}
             </div>
           ) : null}
         </Section>

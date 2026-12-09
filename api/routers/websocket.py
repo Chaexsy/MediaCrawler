@@ -17,135 +17,88 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 import asyncio
-from typing import Set, Optional
-
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-
-from ..services import crawler_manager
+from ..services.legacy import legacy
 
 router = APIRouter(tags=["websocket"])
 
 
-class ConnectionManager:
-    """WebSocket connection manager"""
-
-    def __init__(self):
-        self.active_connections: Set[WebSocket] = set()
-
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.add(websocket)
-
-    def disconnect(self, websocket: WebSocket):
-        self.active_connections.discard(websocket)
-
-    async def broadcast(self, message: dict):
-        """Broadcast message to all connections"""
-        if not self.active_connections:
-            return
-
-        disconnected = []
-        for connection in list(self.active_connections):
-            try:
-                await connection.send_json(message)
-            except Exception:
-                disconnected.append(connection)
-
-        # Clean up disconnected connections
-        for conn in disconnected:
-            self.disconnect(conn)
-
-
-manager = ConnectionManager()
-
-
-async def log_broadcaster():
-    """Background task: read logs from queue and broadcast"""
-    queue = crawler_manager.get_log_queue()
-    while True:
-        try:
-            # Get log entry from queue
-            entry = await queue.get()
-            # Broadcast to all WebSocket connections
-            await manager.broadcast(entry.model_dump())
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            print(f"Log broadcaster error: {e}")
-            await asyncio.sleep(0.1)
-
-
-# Global broadcast task
-_broadcaster_task: Optional[asyncio.Task] = None
-
-
-def start_broadcaster():
-    """Start broadcast task"""
-    global _broadcaster_task
-    if _broadcaster_task is None or _broadcaster_task.done():
-        _broadcaster_task = asyncio.create_task(log_broadcaster())
-
-
 @router.websocket("/ws/logs")
 async def websocket_logs(websocket: WebSocket):
-    """WebSocket log stream"""
-    print("[WS] New connection attempt")
-
+    await websocket.accept()
+    cursor = None
     try:
-        # Ensure broadcast task is running
-        start_broadcaster()
-
-        await manager.connect(websocket)
-        print(f"[WS] Connected, active connections: {len(manager.active_connections)}")
-
-        # Send existing logs
-        for log in crawler_manager.logs:
-            try:
-                await websocket.send_json(log.model_dump())
-            except Exception as e:
-                print(f"[WS] Error sending existing log: {e}")
-                break
-
-        print(f"[WS] Sent {len(crawler_manager.logs)} existing logs, entering main loop")
-
         while True:
-            # Keep connection alive, receive heartbeat or any message
+            for entry in await legacy.logs(500, cursor):
+                await websocket.send_json(entry)
+                cursor = entry["id"]
             try:
-                data = await asyncio.wait_for(
-                    websocket.receive_text(),
-                    timeout=30.0
-                )
-                if data == "ping":
+                if await asyncio.wait_for(websocket.receive_text(), 1) == "ping":
                     await websocket.send_text("pong")
             except asyncio.TimeoutError:
-                # Send ping to keep connection alive
-                try:
-                    await websocket.send_text("ping")
-                except Exception as e:
-                    print(f"[WS] Error sending ping: {e}")
-                    break
-
+                pass
     except WebSocketDisconnect:
-        print("[WS] Client disconnected")
-    except Exception as e:
-        print(f"[WS] Error: {type(e).__name__}: {e}")
-    finally:
-        manager.disconnect(websocket)
-        print(f"[WS] Cleanup done, active connections: {len(manager.active_connections)}")
+        pass
 
 
 @router.websocket("/ws/status")
 async def websocket_status(websocket: WebSocket):
-    """WebSocket status stream"""
     await websocket.accept()
-
     try:
         while True:
-            # Send status every second
-            status = crawler_manager.get_status()
-            await websocket.send_json(status)
+            await websocket.send_json(await legacy.status())
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         pass
+
+
+tasks_ws = APIRouter(tags=["task-streams"])
+
+
+@tasks_ws.websocket("/ws/tasks/{task_id}")
+async def websocket_task(websocket: WebSocket, task_id: str):
+    """Stream a task snapshot and newly persisted logs."""
+    from ..services.task_service import get_task_service
+
+    service = get_task_service()
+    await websocket.accept()
+    last_log_id = None
+    try:
+        while True:
+            task = await service.repo.get_task(task_id)
+            if task is None:
+                await websocket.send_json({"type": "error", "detail": "Task not found"})
+                return
+            logs = await service.repo.logs(task_id, limit=100, after_id=last_log_id)
+            await websocket.send_json({"type": "snapshot", "task": task, "logs": logs})
+            if logs:
+                last_log_id = max(int(item["id"]) for item in logs)
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        return
     except Exception:
-        pass
+        return
+
+
+@tasks_ws.websocket("/ws/tasks")
+async def websocket_tasks(websocket: WebSocket):
+    """Stream the task board snapshots."""
+    from ..services.task_service import get_task_service
+
+    service = get_task_service()
+    await websocket.accept()
+    try:
+        while True:
+            tasks, total = await service.repo.list_tasks(limit=100)
+            await websocket.send_json({"type": "snapshot", "items": tasks, "total": total})
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return

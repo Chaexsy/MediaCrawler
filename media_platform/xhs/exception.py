@@ -29,9 +29,12 @@ class IPBlockError(RequestError):
     """fetch so fast that the server block us ip"""
 
 
-class PlatformAccessError(RequestError):
-    """authentication, rate-limit, or account-security restriction"""
+from tools.platform_errors import (PlatformAccessError, AuthenticationError, VerificationRequiredError, RateLimitError)
 
 
 class NoteNotFoundError(RequestError):
     """Note does not exist or is abnormal"""
+
+
+class LoginError(RuntimeError):
+    """Xiaohongshu login did not establish an authenticated session."""

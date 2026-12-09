@@ -32,6 +32,7 @@ from playwright.async_api import (
 )
 
 import config
+from database import task_mapping as managed
 from base.base_crawler import AbstractCrawler
 from model.m_baidu_tieba import TiebaCreator, TiebaNote
 from proxy.proxy_ip_pool import IpInfoModel, ProxyIpPool, create_ip_pool
@@ -116,6 +117,7 @@ class TieBaCrawler(AbstractCrawler):
 
             # Check login status and perform login if necessary
             if not await self.tieba_client.pong(browser_context=self.browser_context):
+                await managed.login_state(False)
                 login_obj = BaiduTieBaLogin(
                     login_type=config.LOGIN_TYPE,
                     login_phone="",  # your phone number
@@ -129,11 +131,17 @@ class TieBaCrawler(AbstractCrawler):
                     urls=self.cookie_urls,
                 )
 
+                if managed.active() and not await self.tieba_client.pong(browser_context=self.browser_context):
+                    raise managed.BoundaryExit('awaiting_login')
+            if await managed.login_state(True):
+                return
+
             crawler_type_var.set(config.CRAWLER_TYPE)
             if config.CRAWLER_TYPE == "search":
                 # Search for notes and retrieve their comment information.
                 await self.search()
-                await self.get_specified_tieba_notes()
+                if not managed.active():
+                    await self.get_specified_tieba_notes()
             elif config.CRAWLER_TYPE == "detail":
                 # Get the information and comments of the specified post
                 await self.get_specified_notes()
@@ -155,7 +163,7 @@ class TieBaCrawler(AbstractCrawler):
             "[BaiduTieBaCrawler.search] Begin search baidu tieba keywords"
         )
         tieba_limit_count = 10  # tieba limit page fixed value
-        if config.CRAWLER_MAX_NOTES_COUNT < tieba_limit_count:
+        if not managed.active() and config.CRAWLER_MAX_NOTES_COUNT < tieba_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = tieba_limit_count
         start_page = config.START_PAGE
         for keyword in config.KEYWORDS.split(","):
@@ -163,8 +171,8 @@ class TieBaCrawler(AbstractCrawler):
             utils.logger.info(
                 f"[BaiduTieBaCrawler.search] Current search keyword: {keyword}"
             )
-            page = 1
-            while (
+            page = start_page if managed.active() else 1
+            while managed.active() or (
                 page - start_page + 1
             ) * tieba_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
@@ -180,7 +188,7 @@ class TieBaCrawler(AbstractCrawler):
                             keyword=keyword,
                             page=page,
                             page_size=tieba_limit_count,
-                            sort=SearchSortType.TIME_DESC,
+                            sort=SearchSortType(getattr(config,"TIEBA_SORT",SearchSortType.TIME_DESC.value)),
                             note_type=SearchNoteType.FIXED_THREAD,
                         )
                     )
@@ -192,16 +200,22 @@ class TieBaCrawler(AbstractCrawler):
                     utils.logger.info(
                         f"[BaiduTieBaCrawler.search] Note list len: {len(notes_list)}"
                     )
+                    metrics = managed.begin_page()
                     await self.get_specified_notes(
                         note_id_list=[note_detail.note_id for note_detail in notes_list]
                     )
 
+                    await managed.checkpoint("search",page=page+1,completed_page=page,metrics=metrics)
+                    if await managed.full("content"):
+                        break
                     # Sleep after page navigation
                     await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                     utils.logger.info(f"[TieBaCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page}")
 
                     page += 1
                 except Exception as ex:
+                    if managed.active():
+                        raise
                     utils.logger.error(
                         f"[BaiduTieBaCrawler.search] Search keywords error, current page: {page}, current keyword: {keyword}, err: {ex}"
                     )
@@ -214,7 +228,7 @@ class TieBaCrawler(AbstractCrawler):
 
         """
         tieba_limit_count = 30
-        if config.CRAWLER_MAX_NOTES_COUNT < tieba_limit_count:
+        if not managed.active() and config.CRAWLER_MAX_NOTES_COUNT < tieba_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = tieba_limit_count
         for tieba_name in config.TIEBA_NAME_LIST:
             utils.logger.info(
@@ -268,6 +282,8 @@ class TieBaCrawler(AbstractCrawler):
             if note_detail is not None:
                 note_details_model.append(note_detail)
                 await tieba_store.update_tieba_note(note_detail)
+            else:
+                managed.count_page("unavailable")
         await self.batch_get_note_comments(note_details_model)
 
     async def get_note_detail_async_task(
@@ -300,6 +316,8 @@ class TieBaCrawler(AbstractCrawler):
                     return None
                 return note_detail
             except Exception as ex:
+                if managed.active():
+                    raise
                 utils.logger.error(
                     f"[BaiduTieBaCrawler.get_note_detail] Get note detail error: {ex}"
                 )
@@ -383,16 +401,21 @@ class TieBaCrawler(AbstractCrawler):
                 await tieba_store.save_creator(user_info=creator_info)
 
                 # Get all note information of the creator
+                async def save_creator_page(notes):
+                    await tieba_store.batch_update_tieba_notes(notes)
+                    if managed.active(): await self.batch_get_note_comments(notes)
+
                 all_notes_list = (
                     await self.tieba_client.get_all_notes_by_creator_url(
                         creator_url=creator_url,
                         crawl_interval=0,
-                        callback=tieba_store.batch_update_tieba_notes,
-                        max_note_count=config.CRAWLER_MAX_NOTES_COUNT,
+                        callback=save_creator_page,
+                        max_note_count=0 if managed.active() else config.CRAWLER_MAX_NOTES_COUNT,
                     )
                 )
 
-                await self.batch_get_note_comments(all_notes_list)
+                if not managed.active():
+                    await self.batch_get_note_comments(all_notes_list)
 
             else:
                 utils.logger.error(
@@ -439,6 +462,8 @@ class TieBaCrawler(AbstractCrawler):
                         utils.logger.info(f"[TieBaCrawler] Found Tieba link (selector: {selector})")
                         break
                 except Exception:
+                    if managed.active():
+                        raise
                     continue
 
             if not tieba_link:
@@ -484,6 +509,10 @@ class TieBaCrawler(AbstractCrawler):
             utils.logger.info(f"[TieBaCrawler] Successfully entered Tieba via Baidu homepage! Current URL: {current_url}")
 
         except Exception as e:
+
+            if managed.active():
+
+                raise
             utils.logger.error(f"[TieBaCrawler] Failed to access Tieba via Baidu homepage: {e}")
             utils.logger.info("[TieBaCrawler] Fallback: directly accessing Tieba homepage")
             await self.context_page.goto(self.index_url, wait_until="domcontentloaded")
@@ -664,6 +693,10 @@ class TieBaCrawler(AbstractCrawler):
             return browser_context
 
         except Exception as e:
+
+            if managed.active():
+
+                raise
             utils.logger.error(f"[TieBaCrawler] CDP mode launch failed, falling back to standard mode: {e}")
             # Fall back to standard mode
             chromium = playwright.chromium

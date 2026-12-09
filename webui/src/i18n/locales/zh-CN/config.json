@@ -60,6 +60,13 @@
     "headlessMode": "无头模式",
     "headlessModeHint": "无 GUI 运行浏览器"
   },
+  "qrcode": {
+    "title": "扫码登录",
+    "startHint": "选择扫码登录并点击开始爬虫，二维码会在这里显示",
+    "waiting": "任务已启动，正在等待二维码生成...",
+    "readyHint": "请立即使用对应平台 App 扫码登录，二维码有效期有限",
+    "alt": "登录二维码"
+  },
   "button": {
     "initiateScan": "开始爬虫",
     "initiating": "启动中...",

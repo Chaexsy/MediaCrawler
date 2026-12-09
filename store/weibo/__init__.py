@@ -26,6 +26,7 @@ import re
 from typing import List
 
 from tools.user_hash import anonymize_user_id, mask_nickname
+from config.regions import note_region
 from var import source_keyword_var
 
 from ._store_impl import *
@@ -103,6 +104,7 @@ async def update_weibo_note(note_item: Dict):
         "source_keyword": source_keyword_var.get(),
     }
     utils.logger.info(f"[store.weibo.update_weibo_note] weibo note id:{note_id}, title:{save_content_item.get('content')[:24]} ...")
+    save_content_item.update(note_region({**mblog, **save_content_item}))
     await WeibostoreFactory.create_store().store_content(content_item=save_content_item)
 
 
@@ -156,6 +158,7 @@ async def update_weibo_note_comment(note_id: str, comment_item: Dict):
         "nickname": mask_nickname(user_info.get("screen_name", "")),
     }
     utils.logger.info(f"[store.weibo.update_weibo_note_comment] Weibo note comment: {comment_id}, content: {save_comment_item.get('content', '')[:24]} ...")
+    save_comment_item.update(note_region(save_comment_item))
     await WeibostoreFactory.create_store().store_comment(comment_item=save_comment_item)
 
 

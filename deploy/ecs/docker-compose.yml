@@ -1,0 +1,87 @@
+name: birdie-return-home-crawler
+x-runtime: &runtime
+  image: birdie-return-home-crawler:${MEDIACRAWLER_RELEASE:?Set MEDIACRAWLER_RELEASE}
+  init: true
+  restart: unless-stopped
+  env_file:
+    - ${MEDIACRAWLER_STATE_DIR:?Set MEDIACRAWLER_STATE_DIR}/mysql.env
+    - ${MEDIACRAWLER_STATE_DIR:?Set MEDIACRAWLER_STATE_DIR}/sessions.env
+  environment: &environment
+    MEDIACRAWLER_RELEASE: ${MEDIACRAWLER_RELEASE}
+    MEDIACRAWLER_INLINE_WORKER: "false"
+    MEDIACRAWLER_TASK_DB_OPTION: db
+    MEDIACRAWLER_SAVE_DATA_OPTION: db
+    MEDIACRAWLER_ENABLE_CDP_MODE: "false"
+    MEDIACRAWLER_TASK_QR_DIR: /run/mediacrawler
+    MEDIACRAWLER_ACCOUNT_PROFILE_ROOT: /app/browser_data/accounts
+    MEDIACRAWLER_HEARTBEAT_TIMEOUT_SECONDS: "30"
+  networks: [default, birdie-internal]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 25s
+x-heartbeat: &heartbeat
+  test: ["CMD", "python", "-c", "import os,time,sys;sys.exit(int(time.time()-os.stat('/tmp/mediacrawler-heartbeat').st_mtime>25))"]
+  interval: 10s
+  timeout: 4s
+  start_period: 15s
+  retries: 3
+services:
+  api:
+    <<: *runtime
+    build:
+      context: ../..
+      dockerfile: deploy/ecs/Dockerfile
+    environment:
+      <<: *environment
+      MEDIACRAWLER_TASK_ROLE: api
+    ports: ["127.0.0.1:8790:8080"]
+    command: ["python", "-m", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    volumes:
+      - ${MEDIACRAWLER_STATE_DIR}/data:/app/data:ro
+      - qr:/run/mediacrawler:ro
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 4s
+      start_period: 15s
+      retries: 3
+  scheduler:
+    <<: *runtime
+    environment:
+      <<: *environment
+      MEDIACRAWLER_TASK_ROLE: scheduler
+    command: ["python", "-m", "api.scheduler"]
+    volumes:
+      - qr:/run/mediacrawler
+      - ${MEDIACRAWLER_STATE_DIR}/data:/app/data
+    mem_limit: 512m
+    healthcheck: *heartbeat
+  worker:
+    <<: *runtime
+    environment:
+      <<: *environment
+      MEDIACRAWLER_TASK_ROLE: worker
+    command: ["xvfb-run", "-a", "--server-args=-screen 0 1280x800x24 -nolisten tcp", "python", "-m", "api.worker"]
+    deploy:
+      replicas: 2
+    volumes:
+      - ${MEDIACRAWLER_STATE_DIR}/browser_data:/app/browser_data
+      - ${MEDIACRAWLER_STATE_DIR}/data:/app/data
+      - qr:/run/mediacrawler
+    shm_size: 768mb
+    mem_limit: 3g
+    healthcheck: *heartbeat
+volumes:
+  qr:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=16m,noexec,nosuid,nodev
+networks:
+  default:
+    name: birdie-return-home-crawler
+  birdie-internal:
+    external: true
+    name: birdie-internal

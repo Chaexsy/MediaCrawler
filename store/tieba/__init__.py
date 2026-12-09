@@ -22,6 +22,7 @@
 from typing import List
 
 from model.m_baidu_tieba import TiebaComment, TiebaCreator, TiebaNote
+from config.regions import note_region
 from var import source_keyword_var
 
 from ._store_impl import *
@@ -77,6 +78,7 @@ async def update_tieba_note(note_item: TiebaNote):
     save_note_item.update({"last_modify_ts": utils.get_current_timestamp()})
     utils.logger.info(f"[store.tieba.update_tieba_note] tieba note: {save_note_item}")
 
+    save_note_item.update(note_region(save_note_item))
     await TieBaStoreFactory.create_store().store_content(save_note_item)
 
 
@@ -109,6 +111,7 @@ async def update_tieba_note_comment(note_id: str, comment_item: TiebaComment):
     save_comment_item = comment_item.model_dump()
     save_comment_item.update({"last_modify_ts": utils.get_current_timestamp()})
     utils.logger.info(f"[store.tieba.update_tieba_note_comment] tieba note id: {note_id} comment:{save_comment_item}")
+    save_comment_item.update(note_region(save_comment_item))
     await TieBaStoreFactory.create_store().store_comment(save_comment_item)
 
 

@@ -1,0 +1,586 @@
+import { useEffect, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  Download,
+  Trash2,
+} from 'lucide-react'
+import { DataExplorerDialog } from '@/components/data/DataExplorerDialog'
+import api, {
+  taskApi,
+  type AccountRecord,
+  type Capability,
+  type TaskRecord,
+} from '@/lib/api'
+import { errorText } from './TaskForm'
+import { DeleteTask, canDelete } from './DeleteTask'
+import { Modal } from './Modal'
+import { DeleteRecords } from './DeleteRecords'
+import { RecordImages } from './RecordImages'
+import { RawResponses } from './RawResponses'
+
+interface ResultsPage {
+  items: Record<string, unknown>[]
+  total: number
+}
+const fieldLabels: Record<string, string> = {
+  id: '记录编号',
+  title: '标题',
+  desc: '正文',
+  content: '正文',
+  nickname: '昵称',
+  user_nickname: '昵称',
+  location: '笔记地点',
+  ip_location: 'IP 属地',
+  app_location_label: 'App 地点（人工核对）',
+  province: '省 / 自治区 / 直辖市',
+  city: '城市',
+  region_source: '地区来源',
+  region_evidence: '地区识别依据',
+  note_id: '内容 ID',
+  aweme_id: '视频 ID',
+  video_id: '视频 ID',
+  content_id: '内容 ID',
+  dynamic_id: '动态 ID',
+  text: '正文',
+  content_text: '正文',
+  comment_id: '评论 ID',
+  source_keyword: '来源关键词',
+  liked_count: '点赞数',
+  comment_count: '评论数',
+  comments_count: '评论数',
+  collected_count: '收藏数',
+  share_count: '分享数',
+  note_url: '内容链接',
+  aweme_url: '视频链接',
+  time: '发布时间',
+  create_time: '发布时间',
+  publish_time: '发布时间',
+  tag_list: '标签',
+  image_list: '图片列表',
+  video_url: '视频链接',
+  add_ts: '首次采集时间',
+  last_modify_ts: '最近采集时间',
+  last_update_time: '内容更新时间',
+  parent_comment_id: '父评论 ID',
+  sub_comment_count: '子评论数',
+}
+const regionSources: Record<string, string> = {
+  app_location: 'App 地点（人工核对）',
+  place: '平台地点',
+  content: '内容文本提及',
+  ip_location: 'IP 属地',
+}
+function displayValue(key: string, value: unknown) {
+  if (['province', 'city', 'region_source'].includes(key) && !value) return '未识别'
+  if (value === null || value === undefined || value === '') return '—'
+  if (key === 'region_source') return regionSources[String(value)] || String(value)
+  if (
+    [
+      'time',
+      'create_time',
+      'add_ts',
+      'last_modify_ts',
+      'last_update_time',
+    ].includes(key) &&
+    Number(value)
+  ) {
+    const n = Number(value)
+    return new Date(n > 1e11 ? n : n * 1000).toLocaleString('zh-CN')
+  }
+  return String(value)
+}
+export function Results({
+  tasks,
+  accounts,
+  caps,
+  initialTask,
+}: {
+  tasks: TaskRecord[]
+  accounts: AccountRecord[]
+  caps: Capability[]
+  initialTask?: TaskRecord
+}) {
+  const [platform, setPlatform] = useState(initialTask?.platform || 'xhs'),
+    [task, setTask] = useState(initialTask?.task_id || '')
+  const [kind, setKind] = useState('content'),
+    [keyword, setKeyword] = useState(''),
+    [account, setAccount] = useState(''),
+    [offset, setOffset] = useState(0)
+  const [province, setProvince] = useState('')
+  const [city, setCity] = useState('')
+  const [rawOpen, setRawOpen] = useState(false)
+  const managedPlatform = caps.some((capability) => capability.platform === platform)
+  const platformChoices = [
+    ...caps,
+    ...[
+      { platform: 'bili', label: '哔哩哔哩' },
+      { platform: 'ks', label: '快手' },
+      { platform: 'zhihu', label: '知乎' },
+    ].filter((entry) => !caps.some((capability) => capability.platform === entry.platform)),
+  ]
+  const [preview, setPreview] = useState<Record<string, unknown>>(),
+    [deleting, setDeleting] = useState(false)
+  const [selection, setSelection] = useState<{ scope: string; ids: number[] }>({
+    scope: '',
+    ids: [],
+  })
+  const [deletingIds, setDeletingIds] = useState<number[]>()
+  const catalog = useQuery({
+    queryKey: ['result-tasks', platform],
+    queryFn: async ({ signal }) => {
+      const rows: TaskRecord[] = []
+      let total = 0
+      do {
+        const { data } = await api.get<{ items: TaskRecord[]; total: number }>(
+          '/tasks',
+          { params: { platform, limit: 200, offset: rows.length }, signal },
+        )
+        rows.push(...data.items)
+        total = data.total
+        if (!data.items.length) break
+      } while (rows.length < total)
+      return rows
+    },
+  })
+  const current = useQuery({
+    queryKey: ['task', task],
+    enabled: !!task,
+    queryFn: async () => (await taskApi.get(task)).data,
+    refetchInterval: 5000,
+  })
+  const params = new URLSearchParams({ kind, platform })
+  if (keyword) params.set('keyword', keyword)
+  if (account) params.set('account_id', account)
+  if (province) params.set('province', province)
+  if (city) params.set('city', city)
+  const regionParams = new URLSearchParams(params)
+  regionParams.delete('city')
+  if (task) regionParams.set('task_id', task)
+  const regionOptions = useQuery({
+    queryKey: ['record-regions', regionParams.toString()],
+    queryFn: async ({ signal }) => (await api.get<{ provinces: string[]; cities: string[] }>(
+      '/data/regions?' + regionParams.toString(), { signal },
+    )).data,
+    refetchInterval: 15000,
+  })
+  const uri =
+    (task ? `/tasks/${task}/results` : '/data/records') +
+    '?' +
+    params.toString()
+  const page = useQuery({
+    queryKey: ['records', uri, offset],
+    queryFn: async ({ signal }) =>
+      (
+        await api.get<ResultsPage>(uri, {
+          params: { limit: 20, offset },
+          signal,
+        })
+      ).data,
+    refetchInterval: 8000,
+  })
+  const scope = uri + '&offset=' + offset
+  const pageIds = page.data?.items.map((row) => Number(row.id)) || []
+  const selected =
+    selection.scope === scope
+      ? selection.ids.filter((id) => pageIds.includes(id))
+      : []
+  useEffect(() => {
+    setSelection({ scope, ids: [] })
+  }, [scope])
+  useEffect(() => {
+    if (page.data && offset && offset >= page.data.total) {
+      setOffset(Math.max(0, Math.ceil(page.data.total / 20) - 1) * 20)
+    }
+  }, [page.data, offset])
+  const exportPath =
+    '/api/' +
+    (task ? `tasks/${task}/export` : 'data/records') +
+    '?' +
+    params.toString()
+  return (
+    <section className="task-panel results-panel">
+      <div className="task-heading">
+        <div>
+          <h2>{current.data?.name || '采集数据库'}</h2>
+          <small>
+            {task
+              ? '当前任务关联的内容与评论'
+              : '全部平台记录，包含历史采集数据'}
+          </small>
+        </div>
+        <div className="task-actions">
+          <button onClick={() => setRawOpen(true)}>原始响应</button>
+          <DataExplorerDialog />
+        </div>
+      </div>
+      <div className="task-grid results-filters">
+        <label>
+          平台
+          <select
+            value={platform}
+            onChange={(e) => {
+              setPlatform(e.target.value)
+              setTask('')
+              setAccount('')
+              setKind('content')
+              setProvince('')
+              setCity('')
+              setOffset(0)
+            }}
+          >
+            {platformChoices.map((c) => (
+              <option key={c.platform} value={c.platform}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          任务
+          <select
+            aria-label="任务"
+            value={task}
+            onChange={(e) => {
+              setTask(e.target.value)
+              setProvince('')
+              setCity('')
+              setOffset(0)
+            }}
+          >
+            <option value="">全部数据（含历史）</option>
+            {(catalog.data || tasks)
+              .filter((t) => t.platform === platform && t.purpose === 'crawl')
+              .map((t) => (
+                <option key={t.task_id} value={t.task_id}>
+                  {t.name}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label>
+          采集账号
+          <select
+            value={account}
+            onChange={(e) => {
+              setAccount(e.target.value)
+              setOffset(0)
+            }}
+          >
+            <option value="">全部账号</option>
+            {accounts
+              .filter((a) => a.platform === platform)
+              .map((a) => (
+                <option key={a.account_id} value={a.account_id}>
+                  {a.name}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label>
+          搜索内容
+          <input
+            value={keyword}
+            onChange={(e) => {
+              setKeyword(e.target.value)
+              setOffset(0)
+            }}
+            placeholder="来源关键词、标题或正文"
+          />
+        </label>
+        <label>
+          省份
+          <select value={province} onChange={(e) => {
+            setProvince(e.target.value)
+            setCity('')
+            setOffset(0)
+          }}>
+            <option value="">全部省份</option>
+            <option value="__unknown__">未识别省份</option>
+            {Array.from(new Set([...(regionOptions.data?.provinces || []), ...(province && province !== '__unknown__' ? [province] : [])])).map((name) => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          城市
+          <select value={city} onChange={(e) => {
+            setCity(e.target.value)
+            setOffset(0)
+          }}>
+            <option value="">全部城市</option>
+            <option value="__unknown__">未识别城市</option>
+            {Array.from(new Set([...(regionOptions.data?.cities || []), ...(city && city !== '__unknown__' ? [city] : [])])).map((name) => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="table-toolbar results-toolbar">
+        <div className="segmented" aria-label="记录类型">
+          {[
+            ['content', '内容'],
+            ['comments', '评论'],
+            ...(platform === 'bili' ? [['dynamics', '动态']] : []),
+          ].map(([v, l]) => (
+            <button
+              key={v}
+              aria-pressed={kind === v}
+              onClick={() => {
+                setKind(v)
+                setOffset(0)
+              }}
+            >
+              {l}
+            </button>
+          ))}
+        </div>
+        <span className="muted">
+          {page.data ? `${page.data.total.toLocaleString()} 条记录` : '查询中…'}
+        </span>
+        <div className="task-actions">
+          <button
+            className="danger-text"
+            disabled={!managedPlatform || !selected.length}
+            onClick={() => setDeletingIds(selected)}
+          >
+            <Trash2 size={15} />
+            批量删除{selected.length ? `（${selected.length}）` : ''}
+          </button>
+          <a className="button-link" href={exportPath + '&format=csv'}>
+            <Download size={15} />
+            CSV
+          </a>
+          <a className="button-link" href={exportPath + '&format=json'}>
+            JSON
+          </a>
+          {task && (
+            <button
+              className="danger-text"
+              disabled={!current.data || !canDelete(current.data)}
+              title="清理任务全部内容与评论，并重置进度"
+              onClick={() => setDeleting(true)}
+            >
+              <Trash2 size={15} />
+              删除任务数据
+            </button>
+          )}
+        </div>
+      </div>
+      {(page.error || catalog.error || current.error || regionOptions.error) && (
+        <p role="alert">
+          {errorText(page.error || catalog.error || current.error || regionOptions.error)}
+        </p>
+      )}
+      <div className="table-scroll">
+        <table className="admin-table result-table">
+          <thead>
+            <tr>
+              <th className="selection-cell">
+                <input
+                  type="checkbox"
+                  aria-label="选择本页全部数据"
+                  checked={
+                    !!pageIds.length && selected.length === pageIds.length
+                  }
+                  ref={(element) => {
+                    if (element)
+                      element.indeterminate =
+                        selected.length > 0 && selected.length < pageIds.length
+                  }}
+                  disabled={!managedPlatform || !pageIds.length}
+                  onChange={(e) =>
+                    setSelection({
+                      scope,
+                      ids: e.target.checked ? pageIds : [],
+                    })
+                  }
+                />
+              </th>
+              <th>{kind === 'comments' ? '评论内容' : '内容标题 / 摘要'}</th>
+              <th>{kind === 'comments' ? '评论者' : '作者'}</th>
+              <th>省份</th>
+              <th>城市</th>
+              {platform === 'xhs' && kind === 'content' && <th>笔记地点</th>}
+              <th>发布时间</th>
+              <th>来源 / 关联 ID</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {page.data?.items.map((row) => {
+              const timeKey =
+                ['time', 'create_time', 'publish_time'].find((k) => row[k]) ||
+                'time'
+              return (
+                <tr key={String(row.id)}>
+                  <td className="selection-cell">
+                    <input
+                      type="checkbox"
+                      aria-label={`选择记录 ${row.id}`}
+                      checked={selected.includes(Number(row.id))}
+                      disabled={!managedPlatform}
+                      onChange={(e) =>
+                        setSelection({
+                          scope,
+                          ids: e.target.checked
+                            ? [...selected, Number(row.id)]
+                            : selected.filter((id) => id !== Number(row.id)),
+                        })
+                      }
+                    />
+                  </td>
+                  <td>
+                    <button
+                      className="text-button record-title"
+                      onClick={() => setPreview(row)}
+                    >
+                      {String(row.title || row.content || row.desc || row.content_text || row.text || '无标题')}
+                    </button>
+                    <small className="cell-secondary">
+                      {String(
+                        row.comment_id || row.note_id || row.aweme_id || row.video_id || row.content_id || row.dynamic_id || '',
+                      )}
+                    </small>
+                  </td>
+                  <td>{String(row.nickname || row.user_nickname || '—')}</td>
+                  <td>
+                    {displayValue('province', row.province)}
+                    {!!row.ip_location && <small className="cell-secondary">IP 属地 · {String(row.ip_location)}</small>}
+                  </td>
+                  <td>
+                    {row.region_source === 'ip_location' && !row.city ? '属地仅到省级' : displayValue('city', row.city)}
+                    {!!row.region_source && (
+                      <small className="cell-secondary">{displayValue('region_source', row.region_source)}</small>
+                    )}
+                  </td>
+                  {platform === 'xhs' && kind === 'content' && (
+                    <td>
+                      {String(row.location || '—')}
+                      {!!row.app_location_label && (
+                        <small className="cell-secondary">
+                          人工核对 · {String(row.app_location_label)}
+                        </small>
+                      )}
+                    </td>
+                  )}
+                  <td>{displayValue(timeKey, row[timeKey])}</td>
+                  <td>
+                    {String(
+                      row.source_keyword || row.note_id || row.aweme_id || '—',
+                    )}
+                  </td>
+                  <td>
+                    <div className="row-actions">
+                      <button
+                        className="text-button"
+                        onClick={() => setPreview(row)}
+                      >
+                        预览
+                      </button>
+                      <button
+                        className="text-button danger-text"
+                        disabled={!managedPlatform}
+                        aria-label={`删除记录 ${row.id}`}
+                        onClick={() => setDeletingIds([Number(row.id)])}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      {page.data?.total === 0 && (
+        <div className="empty">
+          <Database size={32} />
+          <h3>暂无匹配数据</h3>
+          <p>可调整筛选条件，或查看任务日志中的采集进度。</p>
+        </div>
+      )}
+      <footer className="pagination">
+        <span>每页 20 条</span>
+        <div>
+          <button
+            aria-label="上一页"
+            disabled={!offset}
+            onClick={() => setOffset(Math.max(0, offset - 20))}
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <span>
+            {offset / 20 + 1} /{' '}
+            {Math.max(1, Math.ceil((page.data?.total || 0) / 20))}
+          </span>
+          <button
+            aria-label="下一页"
+            disabled={offset + 20 >= (page.data?.total || 0)}
+            onClick={() => setOffset(offset + 20)}
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+      </footer>
+      {rawOpen && <RawResponses platform={platform} task={task} onClose={() => setRawOpen(false)} />}
+      {preview && (
+        <Modal title="数据详情" wide onClose={() => setPreview(undefined)}>
+          <div className="record-region" aria-label="地区标记">
+            <div><small>省份</small><strong>{displayValue('province', preview.province)}</strong></div>
+            <div><small>城市</small><strong>{preview.region_source === 'ip_location' && !preview.city ? '属地仅到省级' : displayValue('city', preview.city)}</strong></div>
+            <div><small>地区来源</small><strong>{displayValue('region_source', preview.region_source)}</strong></div>
+          </div>
+          {kind !== 'dynamics' && <>
+          <h3>图片列表</h3>
+          <RecordImages
+            platform={platform}
+            kind={kind}
+            id={Number(preview.id)}
+          />
+          </>}
+          <dl className="record-fields">
+            {Object.entries(preview)
+              .filter(
+                ([k]) => !['xsec_token', 'image_list', 'pictures'].includes(k),
+              )
+              .map(([k, v]) => (
+                <div key={k}>
+                  <dt>{fieldLabels[k] || k}</dt>
+                  <dd>{displayValue(k, v)}</dd>
+                </div>
+              ))}
+          </dl>
+        </Modal>
+      )}
+      {deletingIds && (
+        <DeleteRecords
+          platform={platform}
+          kind={kind}
+          ids={deletingIds}
+          taskId={task}
+          onClose={() => setDeletingIds(undefined)}
+          onDone={() => {
+            setDeletingIds(undefined)
+            setSelection({ scope: '', ids: [] })
+            setPreview(undefined)
+          }}
+        />
+      )}
+      {deleting && current.data && (
+        <DeleteTask
+          task={current.data}
+          dataOnly
+          onClose={() => setDeleting(false)}
+          onDone={() => {
+            setDeleting(false)
+            setOffset(0)
+          }}
+        />
+      )}
+    </section>
+  )
+}

@@ -22,6 +22,47 @@ import re
 from typing import Dict, Optional
 
 import humps
+from parsel import Selector
+from config.regions import public_ip_location
+
+
+# The share page embeds JavaScript undefined among otherwise JSON values.
+_JS_STRING_OR_UNDEFINED = re.compile(r'"(?:\\.|[^"\\])*"|\bundefined\b')
+
+
+def extract_share_location(note_id: str, html: str) -> str:
+    """Read the selected note's public POI from its mobile share page."""
+    return extract_share_metadata(note_id, html).get("location", "")
+
+
+def extract_share_metadata(note_id: str, html: str) -> Dict:
+    """Read public location fields only from the matching share-page note."""
+    if not html or "__INITIAL_STATE__" not in html:
+        return {}
+    for script in Selector(text=html, type="html").xpath("//script/text()").getall():
+        assignment = re.match(r"\s*window\.__INITIAL_STATE__\s*=\s*", script)
+        if not assignment:
+            continue
+        payload = script[assignment.end():]
+        if "undefined" in payload:
+            payload = _JS_STRING_OR_UNDEFINED.sub(
+                lambda match: "null" if match[0] == "undefined" else match[0], payload
+            )
+        try:
+            state, _ = json.JSONDecoder().raw_decode(payload)
+            note = state["noteData"]["data"]["noteData"]
+            if note["noteId"] == note_id:
+                result = {}
+                poi = note.get("poi") or {}
+                label = poi.get("name") if isinstance(poi, dict) else ""
+                if isinstance(label, str) and label.strip():
+                    result["location"] = label.strip()
+                if region := public_ip_location(note):
+                    result["ip_location"] = region
+                return result
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+    return {}
 
 
 class XiaoHongShuExtractor:

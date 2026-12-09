@@ -33,9 +33,12 @@ import httpx
 from httpx import Response
 from playwright.async_api import BrowserContext, Page
 from tools.httpx_util import make_async_client
+from tools.request_guard import RequestGuard
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 import config
+from database import raw_archive
+from database import task_mapping as managed
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
 
@@ -59,6 +62,7 @@ class WeiboClient(ProxyRefreshMixin):
         proxy_ip_pool: Optional["ProxyIpPool"] = None,
     ):
         self.proxy = proxy
+        self.request_guard = RequestGuard()
         self.timeout = timeout
         self.headers = headers
         self._host = "https://m.weibo.cn"
@@ -68,14 +72,20 @@ class WeiboClient(ProxyRefreshMixin):
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
 
-    @retry(stop=stop_after_attempt(5), wait=wait_fixed(3))
-    async def request(self, method, url, **kwargs) -> Union[Response, Dict]:
+    async def request(self, method, url, **kwargs):
+        async def operation():
+            return await self._request_once(method, url, **kwargs)
+        return await self.request_guard.run(operation, self)
+
+    async def _request_once(self, method, url, **kwargs) -> Union[Response, Dict]:
+        await managed.boundary()
         # Check if proxy is expired before each request
-        await self._refresh_proxy_if_expired()
+        if self._proxy_ip_pool and self._proxy_ip_pool.is_current_proxy_expired():
+            raise managed.BoundaryExit("proxy_expired")
 
         enable_return_response = kwargs.pop("return_response", False)
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        response = await self.request_guard.send(self, "wb", method, url, client_factory=make_async_client, **kwargs)
+        await self.request_guard.classify(response)
 
         if enable_return_response:
             return response
@@ -84,18 +94,12 @@ class WeiboClient(ProxyRefreshMixin):
             data: Dict = response.json()
         except json.decoder.JSONDecodeError:
             # issue: #771 Search API returns error 432, retry multiple times + update h5 cookies
-            utils.logger.error(f"[WeiboClient.request] request {method}:{url} err code: {response.status_code} res:{response.text}")
-            await self.playwright_page.goto(self._host)
-            await asyncio.sleep(2)
-            await self.update_cookies(browser_context=self.playwright_page.context)
             raise DataFetchError(f"get response code error: {response.status_code}")
 
         ok_code = data.get("ok")
         if ok_code == 0:  # response error
-            utils.logger.error(f"[WeiboClient.request] request {method}:{url} err, res:{data}")
             raise DataFetchError(data.get("msg", "response error"))
         elif ok_code != 1:  # unknown error
-            utils.logger.error(f"[WeiboClient.request] request {method}:{url} err, res:{data}")
             raise DataFetchError(data.get("msg", "unknown error"))
         else:  # response right
             return data.get("data", {})
@@ -208,14 +212,17 @@ class WeiboClient(ProxyRefreshMixin):
         """
         result = []
         is_end = False
-        max_id = -1
-        max_id_type = 0
+        state = await managed.progress("comments",note_id)
+        is_end = state.get("done",False)
+        if managed.active() and (await managed.full("comment") or not await managed.admitted(note_id)): return []
+        max_id = state.get("cursor",-1)
+        max_id_type = state.get("max_id_type",0)
         while not is_end and len(result) < max_count:
             comments_res = await self.get_note_comments(note_id, max_id, max_id_type)
             max_id: int = comments_res.get("max_id")
             max_id_type: int = comments_res.get("max_id_type")
             comment_list: List[Dict] = comments_res.get("data", [])
-            is_end = max_id == 0
+            is_end = not max_id or not comment_list
             if len(result) + len(comment_list) > max_count:
                 comment_list = comment_list[:max_count - len(result)]
             if callback:  # If callback function exists, execute it
@@ -224,6 +231,8 @@ class WeiboClient(ProxyRefreshMixin):
             result.extend(comment_list)
             sub_comment_result = await self.get_comments_all_sub_comments(note_id, comment_list, callback)
             result.extend(sub_comment_result)
+            await managed.checkpoint("comments",note_id,cursor=max_id,max_id_type=max_id_type,done=is_end)
+            if await managed.full("comment"): break
         return result
 
     @staticmethod
@@ -263,6 +272,9 @@ class WeiboClient(ProxyRefreshMixin):
         url = f"{self._host}/detail/{note_id}"
         async with make_async_client(proxy=self.proxy) as client:
             response = await client.request("GET", url, timeout=self.timeout, headers=self.headers)
+            await raw_archive.capture_http("wb", "GET", url, response)
+            if managed.active() and response.status_code in (401, 403, 429):
+                raise managed.BoundaryExit("awaiting_login")
             if response.status_code != 200:
                 raise DataFetchError(f"get weibo detail err: {response.text}")
             match = re.search(r'var \$render_data = (\[.*?\])\[0\]', response.text, re.DOTALL)
@@ -363,7 +375,10 @@ class WeiboClient(ProxyRefreshMixin):
         notes_has_more = True
         since_id = ""
         crawler_total_count = 0
-        while notes_has_more:
+        state = await managed.progress("creator")
+        since_id = state.get("since_id",since_id)
+        crawler_total_count = state.get("count",0)
+        while notes_has_more and not state.get("done"):
             notes_res = await self.get_notes_by_creator(creator_id, container_id, since_id)
             if not notes_res:
                 utils.logger.error(f"[WeiboClient.get_notes_by_creator] The current creator may have been banned by Weibo, so they cannot access the data.")
@@ -376,10 +391,13 @@ class WeiboClient(ProxyRefreshMixin):
             notes = notes_res["cards"]
             utils.logger.info(f"[WeiboClient.get_all_notes_by_creator] got user_id:{creator_id} notes len : {len(notes)}")
             notes = [note for note in notes if note.get("card_type") == 9]
+            metrics = managed.begin_page()
             if callback:
                 await callback(notes)
             await asyncio.sleep(crawl_interval)
             result.extend(notes)
             crawler_total_count += 10
             notes_has_more = notes_res.get("cardlistInfo", {}).get("total", 0) > crawler_total_count
+            await managed.checkpoint("creator",since_id=since_id,count=crawler_total_count,done=not notes_has_more,metrics=metrics)
+            if await managed.full("content"): break
         return result

@@ -8,7 +8,10 @@ import pytest
 from tenacity import RetryError
 
 from media_platform.xhs.client import XiaoHongShuClient
-from media_platform.xhs.exception import IPBlockError, PlatformAccessError
+from media_platform.xhs.exception import (
+    AuthenticationError, IPBlockError, PlatformAccessError,
+    RateLimitError, VerificationRequiredError,
+)
 
 
 class FakeAsyncClient:
@@ -23,6 +26,9 @@ class FakeAsyncClient:
 
     async def request(self, *args, **kwargs):
         return await self.request_impl(*args, **kwargs)
+
+    async def get(self, url, **kwargs):
+        return await self.request_impl("GET", url, **kwargs)
 
 
 def make_client():
@@ -167,7 +173,7 @@ async def test_html_detail_does_not_multiply_transport_retries(monkeypatch):
         lambda **kwargs: FakeAsyncClient(request_impl),
     )
 
-    with pytest.raises(RetryError):
+    with pytest.raises(httpx.ReadTimeout):
         await make_client().get_note_by_id_from_html(
             "test", xsec_source="pc_search", xsec_token="token"
         )
@@ -176,17 +182,66 @@ async def test_html_detail_does_not_multiply_transport_retries(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_html_detail_still_retries_parse_failures():
+async def test_html_detail_does_not_retry_parse_failures():
     client = make_client()
     client.request = AsyncMock(return_value="<html>incomplete</html>")
     client._extractor.extract_note_detail_from_html = Mock(
         side_effect=ValueError("incomplete initial state")
     )
 
-    with pytest.raises(RetryError):
+    with pytest.raises(ValueError):
         await client.get_note_by_id_from_html(
             "test", xsec_source="pc_search", xsec_token="token"
         )
 
-    assert client.request.await_count == 3
-    assert client._extractor.extract_note_detail_from_html.call_count == 3
+    assert client.request.await_count == 1
+    assert client._extractor.extract_note_detail_from_html.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_run", [False, True])
+@pytest.mark.parametrize("status,error", [
+    (401, AuthenticationError), (403, PlatformAccessError), (429, RateLimitError),
+    (461, VerificationRequiredError), (471, VerificationRequiredError),
+])
+async def test_access_status_keeps_reason_without_retries_or_sensitive_headers(
+    monkeypatch, managed_run, status, error, caplog
+):
+    monkeypatch.setattr("media_platform.xhs.client.managed.active", lambda: managed_run)
+    monkeypatch.setattr("media_platform.xhs.client.managed.boundary", AsyncMock())
+    monkeypatch.setattr("media_platform.xhs.client.RequestGuard.before_request", AsyncMock())
+    monkeypatch.setattr("media_platform.xhs.client.RequestGuard.record", AsyncMock())
+    monkeypatch.setattr("media_platform.xhs.client.RequestGuard.limited", AsyncMock(
+        side_effect=RateLimitError("XHS request blocked with HTTP 429", status_code=429)))
+    request = AsyncMock(return_value=httpx.Response(
+        status,
+        json={"success": True, "code": 0},
+        headers={"Verifytype": "slide", "Verifyuuid": "private-verification-session"},
+    ))
+    monkeypatch.setattr("media_platform.xhs.client.make_async_client",
+                        lambda **kwargs: FakeAsyncClient(request))
+    with pytest.raises(error) as caught:
+        await make_client().request("POST", "https://edith.xiaohongshu.com/api/sns/web/v1/search/notes")
+    assert type(caught.value) is error
+    assert caught.value.status_code == status
+    assert "private-verification-session" not in str(caught.value) + caplog.text
+    request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,error", [
+    (401, None), (403, PlatformAccessError), (429, RateLimitError),
+    (461, VerificationRequiredError), (471, VerificationRequiredError),
+])
+async def test_login_probe_preserves_access_restrictions(monkeypatch, status, error):
+    request = AsyncMock(return_value=httpx.Response(status, json={"success": False}))
+    monkeypatch.setattr("media_platform.xhs.client.make_async_client",
+                        lambda **kwargs: FakeAsyncClient(request))
+    client = make_client()
+    client._pre_headers = AsyncMock(return_value={})
+    if error:
+        with pytest.raises(error):
+            await client.pong()
+    else:
+        assert await client.pong() is False
+    request.assert_awaited_once()

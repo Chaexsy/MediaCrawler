@@ -33,6 +33,7 @@ from sqlalchemy import select
 import config
 from base.base_crawler import AbstractStore
 from database.db_session import get_session
+from database import task_mapping as managed
 from database.models import DouyinAweme, DouyinAwemeComment
 from tools import utils, words
 from tools.async_file_writer import AsyncFileWriter
@@ -92,6 +93,8 @@ class DouyinCsvStoreImplement(AbstractStore):
 
 class DouyinDbStoreImplement(AbstractStore):
     async def store_content(self, content_item: Dict):
+        if managed.active():
+            return await managed.save("dy", content_item, comment=False)
         """
         Douyin content DB storage implementation
         Args:
@@ -113,6 +116,8 @@ class DouyinDbStoreImplement(AbstractStore):
             await session.commit()
 
     async def store_comment(self, comment_item: Dict):
+        if managed.active():
+            return await managed.save("dy", comment_item, comment=True)
         """
         Douyin comment DB storage implementation
         Args:

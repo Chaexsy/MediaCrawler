@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-from media_platform.douyin.client import DOUYIN_ARGUS_HEADER_VALUE, DouYinClient
+from media_platform.douyin.client import DouYinClient
 
 COOKIE_DICT = {
     "sessionid": "fake-session",
@@ -44,11 +44,11 @@ def _make_client(cookie_dict: dict) -> DouYinClient:
     )
 
 
-def test_argus_header_is_present_by_default():
+def test_argus_header_is_not_fabricated():
     """x-tt-argus 必须在默认请求头里"""
     client = _make_client(COOKIE_DICT)
 
-    assert client.headers.get("x-tt-argus") == DOUYIN_ARGUS_HEADER_VALUE
+    assert client.headers.get("x-tt-argus") is None
 
 
 def test_uifid_header_comes_from_cookie():
@@ -70,7 +70,7 @@ def test_missing_uifid_omits_header():
     client = _make_client({"sessionid": "s"})
 
     assert client.headers.get("uifid") is None
-    assert client.headers.get("x-tt-argus") == DOUYIN_ARGUS_HEADER_VALUE
+    assert client.headers.get("x-tt-argus") is None
 
 
 def test_caller_supplied_values_win():

@@ -68,7 +68,7 @@ class WanDouHttpProxy(ProxyProvider):
         ip_infos = []
         async with make_async_client() as client:
             url = self.api_path + "?" + urlencode(self.params)
-            utils.logger.info(f"[WanDouHttpProxy.get_proxy] get ip proxy url:{url}")
+            utils.logger.info("[WanDouHttpProxy.get_proxy] requesting a proxy endpoint")
             response = await client.get(
                 url,
                 headers={

@@ -5,7 +5,7 @@
 覆盖：
 1. ORM 自省 —— database.models 中无禁用列、creator 档案表已删除、内容/评论表含 creator_hash。
 2. 提取层 —— 用 mock API/HTML payload 喂各平台提取器，断言输出 dict 不含禁用字段、
-   不含原始 user_id、昵称已脱敏且不等于原文。
+   不含原始 user_id。其他平台昵称仍脱敏，小红书笔记/评论保留公开展示昵称和 IP 属地名称。
 3. 仓库 grep 断言 —— store/ 与 media_platform/ 不再把禁用字段作为存储 dict 的 key。
 """
 import re
@@ -20,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FORBIDDEN_KEYS = {
     "user_id", "sec_uid", "short_user_id", "user_unique_id", "user_signature",
     "avatar", "user_avatar", "face", "sign", "profile_url", "user_link",
-    "url_token", "user_url_token", "ip_location", "ip_address", "gender", "sex",
+    "url_token", "user_url_token", "ip_address", "gender", "sex",
     "up_id", "fan_id", "up_name", "fan_name", "up_avatar", "fan_avatar",
     "up_sign", "fan_sign", "mid",
 }
@@ -84,6 +84,10 @@ def _check_nickname_masked(d: dict, raw: str, label: str):
         assert MASK_RE.match(val) or "*" in val, f"[{label}] {k} 未脱敏: {val}"
 
 
+def _check_xhs_nickname(d: dict, raw: str, label: str):
+    assert d.get("nickname") == raw, f"[{label}] 小红书公开昵称不完整: {d.get('nickname')!r}"
+
+
 def test_mask_and_hash_tools():
     from tools.user_hash import anonymize_user_id, mask_nickname
     h = anonymize_user_id("12345")
@@ -96,7 +100,7 @@ def test_mask_and_hash_tools():
     assert mask_nickname("a") == "*"
 
 
-def test_xhs_note_extraction_masks_user_info():
+def test_xhs_note_extraction_keeps_public_nickname_and_location():
     import asyncio
     import store.xhs as xs
     note_item = {
@@ -108,6 +112,7 @@ def test_xhs_note_extraction_masks_user_info():
         "last_update_time": 0,
         "user": {"user_id": "u123", "nickname": "小红同学", "avatar": "http://x/a.jpg"},
         "ip_location": "上海",
+        "location": "上海市浦东新区",
         "interact_info": {"liked_count": "1", "collected_count": "0",
                           "comment_count": "0", "share_count": "0"},
         "image_list": [], "tag_list": [], "xsec_token": "tok",
@@ -126,7 +131,9 @@ def test_xhs_note_extraction_masks_user_info():
         xs.XhsStoreFactory.create_store = orig
     _check_no_forbidden_keys(captured, "xhs_note")
     assert captured.get("creator_hash") != "u123"
-    _check_nickname_masked(captured, "小红同学", "xhs_note")
+    _check_xhs_nickname(captured, "小红同学", "xhs_note")
+    assert captured.get("location") == "上海市浦东新区"
+    assert captured.get("ip_location") == "上海"
 
 
 def test_tieba_note_extraction_masks_user_info():

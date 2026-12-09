@@ -98,7 +98,11 @@ async def test_xhs_detail_stores_note_before_downloading_live_photo(
         f"https://www.xiaohongshu.com/explore/{note_id}?xsec_token=test&xsec_source=pc_search",
     ])
     crawler = XiaoHongShuCrawler()
-    crawler.xhs_client = SimpleNamespace(proxy=None, get_note_by_id=AsyncMock(return_value=note))
+    crawler.xhs_client = SimpleNamespace(
+        proxy=None,
+        get_note_by_id=AsyncMock(return_value=note),
+        get_share_metadata=AsyncMock(return_value={}),
+    )
     crawler.user_agent = "integration-test-agent"
 
     await crawler.get_specified_notes()

@@ -118,6 +118,8 @@ async def update_douyin_aweme(aweme_item: Dict):
     }
     utils.logger.info(f"[store.douyin.update_douyin_aweme] douyin aweme id:{aweme_id}, title:{save_content_item.get('title')}")
     save_content_item.update(note_region({**aweme_item, **save_content_item}))
+    from database.lead_state import stamp
+    stamp(save_content_item, aweme_item)
     await DouyinStoreFactory.create_store().store_content(content_item=save_content_item)
 
 

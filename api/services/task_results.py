@@ -4,9 +4,9 @@ import csv
 import io
 import json
 from urllib.parse import urlsplit, urlunsplit
-from sqlalchemy import select, func, or_
+from sqlalchemy import case, select, func, or_
 from database import task_models as m
-from database import models as r
+from database import models as r, lead_state
 from database.task_mapping import TABLES
 
 RESULT_TABLES = {
@@ -18,6 +18,8 @@ RESULT_TABLES = {
 
 
 def safe_result(key, value):
+    if key == "image_object_keys":
+        return json.loads(value or "[]")
     if key.endswith("_url") and isinstance(value, str):
         try:
             u = urlsplit(value)
@@ -27,14 +29,36 @@ def safe_result(key, value):
     return value
 
 
-def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard_id=None, province=None, city=None):
+def group_identical_posts(query, table, fields):
+    # One post may be mapped to multiple tasks. Filter and uniquify IDs before counting text matches.
+    columns = [table.id, table.text_sha256]
+    if hasattr(table, "lead_status"):
+        columns.append(table.lead_status)
+    posts = query.with_only_columns(*columns).distinct().subquery().c
+    representative = func.min(posts.id)
+    if "lead_status" in posts:
+        active_id = case((posts.lead_status.in_(lead_state.OPEN_STATES), posts.id))
+        representative = func.coalesce(func.min(active_id), representative)
+    # An incomplete or empty body gets its own group, even when another title matches.
+    separate_id = case((posts.text_sha256.is_(None), posts.id))
+    groups = select(representative.label("post_id"), func.count().label("identical_count")).group_by(
+        posts.text_sha256, separate_id
+    ).subquery()
+    return select(*fields, groups.c.identical_count).join(groups, groups.c.post_id == table.id)
+
+
+def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard_id=None, province=None, city=None,
+              lead_status=None, deduplicate=False):
     model, comments, content_key = RESULT_TABLES[platform]
     comment = kind == "comments"
     table = comments if comment else model
     if kind == "dynamics":
         table = r.BilibiliUpDynamic
-    fields = [col for col in table.__table__.columns if col.key != "xsec_token"]
+    internal = lead_state.PRIVATE_FIELDS | {"xsec_token"}
+    fields = [col for col in table.__table__.columns if col.key not in internal]
     query = select(*fields)
+    if lead_status and hasattr(table, "lead_status"):
+        query = query.where(table.lead_status == lead_status)
     if task_id or account_id:
         mapping = m.CrawlerTaskCommentMap if comment else m.CrawlerTaskContentMap
         key = "comment_id" if comment else content_key
@@ -59,6 +83,11 @@ def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard
         ]
         if task_id or account_id:
             expressions.append(m.CrawlerTaskShard.target.contains(keyword, autoescape=True))
+        if task_id and not comment:
+            hit, shard = m.CrawlerQueryHit, m.CrawlerTaskShard
+            expressions.append(select(hit.content_id).join(shard, shard.shard_id == hit.shard_id).where(
+                hit.task_id == task_id, hit.admitted.is_(True), hit.content_id == getattr(table, content_key),
+                shard.target.contains(keyword, autoescape=True)).correlate(table).exists())
         if comment:
             query = query.join(
                 model, getattr(model, content_key) == getattr(table, content_key)
@@ -70,7 +99,11 @@ def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard
             query = query.where(or_(field.is_(None), field == ""))
         elif value:
             query = query.where(field == value)
-    return query.distinct().order_by(table.id.desc()), [col.key for col in fields]
+    if deduplicate and kind == "content" and hasattr(table, "text_sha256"):
+        query = group_identical_posts(query, table, fields)
+    else:
+        query = query.distinct()
+    return query.order_by(table.id.desc()), list(query.selected_columns.keys())
 
 
 async def regions(repo, query):
@@ -85,16 +118,22 @@ async def regions(repo, query):
 
 async def results(repo, query, limit, offset):
     async with repo.sessions() as db:
-        count = await db.scalar(
-            select(func.count()).select_from(query.order_by(None).subquery())
-        )
+        source = query.order_by(None).subquery()
+        counts = select(func.count()).select_from(source)
+        grouped = "identical_count" in source.c
+        if grouped:
+            counts = counts.add_columns(func.sum(source.c.identical_count))
+        totals = (await db.execute(counts)).one()
         rows = (await db.execute(query.limit(limit).offset(offset))).mappings()
-        return {
+        page = {
             "items": [{k: safe_result(k, v) for k, v in row.items()} for row in rows],
-            "total": count,
+            "total": totals[0],
             "limit": limit,
             "offset": offset,
         }
+        if grouped:
+            page["original_total"] = int(totals[1] or 0)
+        return page
 
 
 async def export(repo, query, fields, fmt):
@@ -119,7 +158,7 @@ async def export(repo, query, fields, fmt):
                         (
                             "'" + v
                             if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r")
-                            else v
+                            else json.dumps(v, ensure_ascii=False) if isinstance(v, list) else v
                         )
                         for v in clean.values()
                     ]
@@ -159,7 +198,7 @@ async def materialize(repo, task, shard, directory):
                     if not await mongo.save_or_update(
                         "comments" if kind == "comments" else "contents",
                         {key: row[key]},
-                        dict(row),
+                        {k: safe_result(k, v) for k, v in row.items()},
                     ):
                         raise RuntimeError("MongoDB 写入失败")
             continue
@@ -192,7 +231,8 @@ async def materialize(repo, task, shard, directory):
                         for row in rows:
                             cells = []
                             for key, value in row.items():
-                                cell = WriteOnlyCell(sheet, value=safe_result(key, value))
+                                clean = safe_result(key, value)
+                                cell = WriteOnlyCell(sheet, value=json.dumps(clean) if isinstance(clean, list) else clean)
                                 if isinstance(value, str):
                                     cell.data_type = "s"
                                 cells.append(cell)

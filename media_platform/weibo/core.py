@@ -37,12 +37,13 @@ from playwright.async_api import (
 )
 
 import config
-from database import task_mapping as managed
+from database import task_mapping as managed, lead_state
 from base.base_crawler import AbstractCrawler
-from media_downloader import MediaDownloader
+from media_downloader import MediaDownloader, MediaType
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import weibo as weibo_store
 from tools import utils
+from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -82,7 +83,7 @@ class WeiboCrawler(AbstractCrawler):
 
             self.context_page = await self.browser_context.new_page()
             self.user_agent = await self.context_page.evaluate("() => navigator.userAgent")
-            await self.context_page.goto(self.index_url)
+            await guarded_navigation(self.context_page, self.index_url, "wb")
             await asyncio.sleep(2)
 
 
@@ -101,7 +102,7 @@ class WeiboCrawler(AbstractCrawler):
 
                 # After successful login, redirect to mobile website and update mobile cookies
                 utils.logger.info("[WeiboCrawler.start] redirect weibo mobile homepage and update cookies on mobile platform")
-                await self.context_page.goto(self.mobile_index_url)
+                await guarded_navigation(self.context_page, self.mobile_index_url, "wb")
                 await asyncio.sleep(3)
                 # Only get mobile cookies to avoid confusion between PC and mobile cookies
                 await self.wb_client.update_cookies(
@@ -113,6 +114,7 @@ class WeiboCrawler(AbstractCrawler):
                     raise managed.BoundaryExit('awaiting_login')
             if await managed.login_state(True):
                 return
+            await managed.pending_images(self._get_media_downloader)
 
             crawler_type_var.set(config.CRAWLER_TYPE)
             if config.CRAWLER_TYPE == "search":
@@ -124,8 +126,8 @@ class WeiboCrawler(AbstractCrawler):
             elif config.CRAWLER_TYPE == "creator":
                 # Get creator's information and their notes and comments
                 await self.get_creators_and_notes()
-            else:
-                pass
+            if managed.active() and config.CRAWLER_TYPE in ("search", "creator"):
+                await managed.refresh_existing("wb", self.wb_client.get_note_info_by_id, weibo_store.update_weibo_note)
             utils.logger.info("[WeiboCrawler.start] Weibo Crawler finished ...")
 
     async def search(self):
@@ -156,6 +158,9 @@ class WeiboCrawler(AbstractCrawler):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[WeiboCrawler.search] Current search keyword: {keyword}")
             page = start_page if managed.active() else 1
+            progress = managed.PageProgress()
+            if (await managed.progress("search")).get("done"):
+                continue
             while managed.active() or (page - start_page + 1) * weibo_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[WeiboCrawler.search] Skip page: {page}")
@@ -163,24 +168,19 @@ class WeiboCrawler(AbstractCrawler):
                     continue
                 utils.logger.info(f"[WeiboCrawler.search] search weibo keyword: {keyword}, page: {page}")
                 search_res = await self.wb_client.get_note_by_keyword(keyword=keyword, page=page, search_type=search_type)
+                if managed.active() and not isinstance(search_res.get("cards"), list):
+                    raise DataFetchError("微博搜索响应缺少结果列表")
                 note_id_list: List[str] = []
                 note_list = filter_search_result_card(search_res.get("cards"))
                 if managed.active() and not note_list:
+                    await managed.checkpoint("search", page=page, done=True)
                     break
+                if managed.active() and not any((item.get("mblog") or {}).get("id") for item in note_list):
+                    raise DataFetchError("微博搜索结果缺少有效帖子 ID")
+                progress.check((item.get("mblog") or {}).get("id") for item in note_list)
                 # If full text fetching is enabled, batch get full text of posts
                 metrics = managed.begin_page()
-                note_list = await self.batch_get_notes_full_text(note_list)
-                for note_item in note_list:
-                    if note_item:
-                        mblog: Dict = note_item.get("mblog")
-                        if mblog:
-                            note_id_list.append(mblog.get("id"))
-                            await weibo_store.update_weibo_note(note_item)
-                            await self.download_media(mblog)
-                        else:
-                            managed.count_page("unavailable")
-                    else:
-                        managed.count_page("unavailable")
+                note_id_list = await self.save_page(note_list)
 
                 page += 1
 
@@ -192,6 +192,58 @@ class WeiboCrawler(AbstractCrawler):
                 await managed.checkpoint("search",page=page,completed_page=page-1,metrics=metrics)
                 if await managed.full("content"):
                     break
+
+    async def save_page(self, cards):
+        ids = []
+        observation = lead_state.latest.get()
+        truncated = {str(post["id"]) for card in cards if (post := (card or {}).get("mblog")) and post.get("id")
+                     and post.get("isLongText") and not post.get("longTextContent")}
+        history = None
+        if truncated and managed.active() and config.ENABLE_WEIBO_FULL_TEXT:
+            history = await managed.detail_history(truncated)
+        for card in cards:
+            post = (card or {}).get("mblog") or {}
+            if not post.get("id"):
+                managed.count_page("unavailable")
+                continue
+            identity = str(post["id"])
+            ids.append(post["id"])
+            withdrawn = lead_state.explicit_withdrawal(post)
+            if history and identity in truncated and not withdrawn:
+                if await managed.full("content") or await managed.skip_detail("wb", history, identity):
+                    continue
+            if managed.active():
+                post["_observation"] = observation
+            if not withdrawn:
+                card, = await self.batch_get_notes_full_text([card])
+            await weibo_store.update_weibo_note(card)
+            await self.download_media(card["mblog"])
+        return ids
+
+    async def batch_get_notes_full_text(self, note_list: List[Dict]) -> List[Dict]:
+        """Keep ordinary cards and embedded full text. Only truncated cards need a detail read."""
+        if not config.ENABLE_WEIBO_FULL_TEXT:
+            return note_list
+        results = []
+        for card in note_list:
+            post = card.get("mblog") or {}
+            if not post.get("isLongText") or not post.get("id"):
+                results.append(card)
+                continue
+            full_text = post.get("longTextContent")
+            if not full_text:
+                detail = await self.wb_client.get_note_info_by_id(str(post["id"]))
+                body = detail.get("mblog") or {}
+                if managed.active():
+                    post["_observation"] = lead_state.latest.get()
+                    if lead_state.explicit_withdrawal(body):
+                        results.append({**card, "mblog": {**post, "withdrawn": True}})
+                        continue
+                full_text = body.get("longTextContent") or body.get("text")
+            if not full_text:
+                raise DataFetchError("微博长文缺少正文")
+            results.append({**card, "mblog": {**post, "text": full_text, "longTextContent": full_text}})
+        return results
 
     async def get_specified_notes(self):
         """
@@ -219,6 +271,8 @@ class WeiboCrawler(AbstractCrawler):
         async with semaphore:
             try:
                 result = await self.wb_client.get_note_info_by_id(note_id)
+                if managed.active() and result.get("mblog"):
+                    result["mblog"]["_observation"] = lead_state.latest.get()
 
                 # Sleep after fetching note details
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
@@ -231,6 +285,8 @@ class WeiboCrawler(AbstractCrawler):
                 utils.logger.error(f"[WeiboCrawler.get_note_info_task] Get note detail error: {ex}")
                 return None
             except KeyError as ex:
+                if managed.active():
+                    raise DataFetchError("微博详情缺少必要字段") from ex
                 utils.logger.error(f"[WeiboCrawler.get_note_info_task] have not fund note detail note_id:{note_id}, err: {ex}")
                 return None
 
@@ -283,16 +339,16 @@ class WeiboCrawler(AbstractCrawler):
                 utils.logger.error(f"[WeiboCrawler.get_note_comments] may be been blocked, err:{e}")
 
     async def download_media(self, mblog: Dict) -> None:
-        """下载微博的媒体资源（配图，或视频 + 封面）
+        """下载静态图片或视频预览图。
 
         :param mblog: 微博正文数据
         """
         if not config.ENABLE_GET_MEDIA:
             return
-        if managed.active() and not await managed.admitted(mblog.get("id")):
-            return
+        if managed.active():
+            return await managed.pending_images(self._get_media_downloader)
         try:
-            items = weibo_media.build_media_items(mblog)
+            items = [i for i in weibo_media.build_media_items(mblog) if i.media_type == MediaType.IMAGE]
             if items:
                 await self._get_media_downloader().download_all(items)
         except Exception as exc:
@@ -306,6 +362,7 @@ class WeiboCrawler(AbstractCrawler):
         if self._media_downloader is None:
             self._media_downloader = MediaDownloader(
                 platform="wb",
+                request_guard=self.wb_client.request_guard if managed.active() else None,
                 proxy=getattr(self.wb_client, "proxy", None),
                 extra_headers=self._media_headers(),
             )
@@ -345,16 +402,9 @@ class WeiboCrawler(AbstractCrawler):
 
                 # Create a wrapper callback to get full text before saving data
                 async def save_notes_with_full_text(note_list: List[Dict]):
-                    # If full text fetching is enabled, batch get full text first
-                    updated_note_list = await self.batch_get_notes_full_text(note_list)
-                    await weibo_store.batch_update_weibo_notes(updated_note_list)
-                    for note_item in updated_note_list:
-                        mblog = (note_item or {}).get("mblog")
-                        if mblog:
-                            await self.download_media(mblog)
-
+                    ids = await self.save_page(note_list)
                     if managed.active():
-                        await self.batch_get_notes_comments([n['mblog']['id'] for n in updated_note_list if n.get('mblog')])
+                        await self.batch_get_notes_comments(ids)
 
                 # Get all note information of the creator
                 all_notes_list = await self.wb_client.get_all_notes_by_creator_id(
@@ -369,6 +419,8 @@ class WeiboCrawler(AbstractCrawler):
                     await self.batch_get_notes_comments(note_ids)
 
             else:
+                if managed.active():
+                    raise DataFetchError("微博未返回作者信息")
                 utils.logger.error(f"[WeiboCrawler.get_creators_and_notes] get creator info error, creator_id:{user_id}")
 
     async def create_weibo_client(self, httpx_proxy: Optional[str]) -> WeiboClient:

@@ -26,9 +26,12 @@
 # 创作者个人档案表（XhsCreator/DyCreator/WeiboCreator/TiebaCreator/
 # ZhihuCreator/BilibiliUpInfo/BilibiliContactInfo）已整体移除。
 
+import sqlalchemy as sa
 from sqlalchemy import create_engine, Column, Integer, Text, String, BigInteger
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
+
+from database.exact_content import text_digest
 
 Base = declarative_base()
 
@@ -37,6 +40,39 @@ class _RegionColumns:
     city = Column(String(64), index=True, comment='城市标记')
     region_source = Column(String(32), comment='地区识别来源')
     region_evidence = Column(Text, comment='地区识别依据')
+
+
+class _TextColumns:
+    text_sha256 = Column(String(64), index=True)
+
+
+@sa.event.listens_for(_TextColumns, 'before_insert', propagate=True)
+@sa.event.listens_for(_TextColumns, 'before_update', propagate=True)
+def index_post_text(mapper, connection, row):
+    complete = row.__dict__.pop('_observed_text_complete', None)
+    state = sa.inspect(row)
+    fields = ('content',) if hasattr(row, 'content') else ('title', 'desc')
+    if complete is None and not state.pending and not any(state.attrs[k].history.has_changes() for k in fields):
+        return
+    title = getattr(row, 'title', None)
+    body = getattr(row, fields[-1])
+    row.text_sha256 = None if complete is False else text_digest(title, body)
+
+
+class _LeadColumns(_TextColumns):
+    image_object_keys = Column(Text)
+    video_preview_key = Column(String(160))
+    video_preview_source = Column(String(16))
+    media_status = Column(String(16))
+    media_updated_at = Column(BigInteger)
+    content_version = Column(Integer, nullable=False, server_default='0')
+    lead_status = Column(String(16), nullable=False, server_default='pending')
+    withdrawn = Column(sa.Boolean, nullable=False, server_default='0')
+    observed_us = Column(BigInteger)
+    observed_source = Column(String(36))
+    observed_grant = Column(Integer)
+    last_response_id = Column(String(36))
+    reusable_detail = Column(sa.Boolean, nullable=False, server_default='0')
 
 
 class BilibiliVideo(_RegionColumns, Base):
@@ -93,7 +129,7 @@ class BilibiliUpDynamic(_RegionColumns, Base):
     add_ts = Column(BigInteger, comment='添加时间戳')
     last_modify_ts = Column(BigInteger, comment='最后修改时间戳')
 
-class DouyinAweme(_RegionColumns, Base):
+class DouyinAweme(_LeadColumns, _RegionColumns, Base):
     __tablename__ = 'douyin_aweme'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -164,7 +200,7 @@ class KuaishouVideoComment(_RegionColumns, Base):
     create_time = Column(BigInteger, comment='创建时间戳')
     sub_comment_count = Column(Text, comment='子评论数')
 
-class WeiboNote(_RegionColumns, Base):
+class WeiboNote(_LeadColumns, _RegionColumns, Base):
     __tablename__ = 'weibo_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -197,7 +233,7 @@ class WeiboNoteComment(_RegionColumns, Base):
     sub_comment_count = Column(Text, comment='子评论数')
     parent_comment_id = Column(String(255), comment='父评论ID')
 
-class XhsNote(_RegionColumns, Base):
+class XhsNote(_LeadColumns, _RegionColumns, Base):
     __tablename__ = 'xhs_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     creator_hash = Column(String(64), index=True, comment='创作者匿名哈希')
@@ -241,7 +277,7 @@ class XhsNoteComment(_RegionColumns, Base):
     parent_comment_id = Column(String(255), comment='父评论ID')
     like_count = Column(Text, comment='点赞数')
 
-class TiebaNote(_RegionColumns, Base):
+class TiebaNote(_TextColumns, _RegionColumns, Base):
     __tablename__ = 'tieba_note'
     id = Column(Integer, primary_key=True, comment='主键ID')
     note_id = Column(String(644), index=True, comment='笔记ID')

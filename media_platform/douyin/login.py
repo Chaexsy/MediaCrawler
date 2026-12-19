@@ -91,6 +91,9 @@ class DouYinLogin(AbstractLogin):
     @retry(stop=stop_after_attempt(600), wait=wait_fixed(1), retry=retry_if_result(lambda value: value is False))
     async def check_login_state(self):
         """Check if the current login status is successful and return True otherwise return False"""
+        return await self.logged_in()
+
+    async def logged_in(self):
         current_cookie = await self.browser_context.cookies()
         _, cookie_dict = utils.convert_cookies(current_cookie)
 
@@ -182,18 +185,27 @@ class DouYinLogin(AbstractLogin):
 
         from database import task_mapping as managed
         if managed.active():
-            from tools.request_guard import RequestGuard, human_review
+            from tools.request_guard import RequestGuard
             from api.services.browser_verification import BrowserVerification
             guard = RequestGuard()
             event_id = await guard.record("verification", "登录页面要求人工验证", retain_session=True)
-            async def check():
-                return not await self.context_page.locator(back_selector).is_visible()
-            await BrowserVerification(self.context_page, check).run(None)
-            from api.services.account_risk import resolve
-            from api.services.task_store import get_task_repository
             async with managed.ownership() as (_, _, shard):
                 account_id = shard.account_id
-            await resolve(get_task_repository(), account_id, "用户完成登录页验证", event_id=event_id)
+            await managed.checkpoint("verification", account_id=account_id, risk_event_id=event_id)
+
+            async def check():
+                if await self.context_page.locator(back_selector).is_visible() or not await self.logged_in():
+                    return False
+                from api.services import account_risk
+                from api.services.task_store import get_task_repository
+                token = account_risk.reviewing_request.set(event_id)
+                try:
+                    await account_risk.resolve(get_task_repository(), account_id, "人工确认并核验登录成功", event_id=event_id)
+                finally:
+                    account_risk.reviewing_request.reset(token)
+                return True
+
+            await BrowserVerification(self.context_page, check, operation="登录状态").run(None)
         else:
             await self.context_page.locator(back_selector).wait_for(state="hidden", timeout=600000)
 

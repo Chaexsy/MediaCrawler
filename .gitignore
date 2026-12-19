@@ -121,6 +121,9 @@ celerybeat.pid
 
 # Environments
 .env
+/deploy/ecs-ssh.txt
+/deploy/钉钉群机器人.txt
+verification.env
 .venv
 /env/
 venv/

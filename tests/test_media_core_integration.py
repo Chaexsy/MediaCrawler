@@ -112,12 +112,12 @@ async def test_xhs_detail_stores_note_before_downloading_live_photo(
     assert note["image_list"] == original_images
     directory = media_dir(tmp_path, "xhs", note_id)
     assert_downloaded(directory, "001.jpg")
-    assert_downloaded(directory, "001_live.mp4")
-    assert server.request_count == 2
+    assert not (directory / "001_live.mp4").exists()
+    assert server.request_count == 1
 
 
 @pytest.mark.asyncio
-async def test_xhs_core_downloads_cover_and_video(server, tmp_path):
+async def test_xhs_core_downloads_only_cover(server, tmp_path):
     note = {
         "note_id": "xhs-e2e-video",
         "type": "video",
@@ -136,8 +136,8 @@ async def test_xhs_core_downloads_cover_and_video(server, tmp_path):
 
     directory = media_dir(tmp_path, "xhs", "xhs-e2e-video")
     assert_downloaded(directory, "cover.jpg")
-    assert_downloaded(directory, "video.mp4")
-    assert server.request_count == 2
+    assert not (directory / "video.mp4").exists()
+    assert server.request_count == 1
 
 
 @pytest.mark.asyncio
@@ -183,7 +183,7 @@ async def test_xhs_core_sends_referer(server, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_douyin_core_downloads_cover_and_video(server, tmp_path):
+async def test_douyin_core_downloads_only_cover(server, tmp_path):
     aweme = {
         "aweme_id": "dy-e2e-video",
         "video": {
@@ -201,7 +201,8 @@ async def test_douyin_core_downloads_cover_and_video(server, tmp_path):
 
     directory = media_dir(tmp_path, "dy", "dy-e2e-video")
     assert_downloaded(directory, "cover.jpg")
-    assert_downloaded(directory, "video.mp4")
+    assert not (directory / "video.mp4").exists()
+    assert server.request_count == 1
     sent = server.requests[0].headers
     assert sent.get("referer") == "https://www.douyin.com/"
     assert sent.get("user-agent") == "dy-agent"
@@ -254,7 +255,7 @@ async def test_kuaishou_core_downloads_cover_and_video(server, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_weibo_core_downloads_cover_and_video(server, tmp_path):
+async def test_weibo_core_downloads_only_cover(server, tmp_path):
     mblog = {
         "id": "wb-e2e-video",
         "page_info": {
@@ -270,7 +271,8 @@ async def test_weibo_core_downloads_cover_and_video(server, tmp_path):
 
     directory = media_dir(tmp_path, "wb", "wb-e2e-video")
     assert_downloaded(directory, "cover.jpg")
-    assert_downloaded(directory, "video.mp4")
+    assert not (directory / "video.mp4").exists()
+    assert server.request_count == 1
 
 
 # --------------------------------------------------------------------------- bilibili
@@ -527,7 +529,7 @@ async def test_bilibili_download_media_survives_play_url_failure(server, tmp_pat
 async def test_live_photo_switch_and_pairing_through_core(
     server, tmp_path, monkeypatch, platform, media_enabled, live_enabled,
 ):
-    """真实 core -> 提取器 -> 下载器：配对文件、403 后 CDN 回退和两层开关。"""
+    """实况图开关的旧值也只允许下载静态图。"""
     monkeypatch.setattr(config, "ENABLE_GET_MEDIA", media_enabled)
     monkeypatch.setattr(config, "DOWNLOAD_LIVE_PHOTO", live_enabled)
     live_url = server.url("/ok/live2?ct=video/mp4")
@@ -568,10 +570,8 @@ async def test_live_photo_switch_and_pairing_through_core(
         return
 
     expected = {"002.jpg": b"static-two", "003.jpg": b"static-three"}
-    if live_enabled:
-        expected["002_live.mp4"] = b"live-two"
     assert {path.name: path.read_bytes() for path in directory.iterdir()} == expected
-    assert server.request_count == (4 if live_enabled else 2)
+    assert server.request_count == 2
     assert all("cookie" not in request.headers for request in server.requests)
 
 

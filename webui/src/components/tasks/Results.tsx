@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronLeft,
   ChevronRight,
@@ -24,9 +24,11 @@ import { RawResponses } from './RawResponses'
 interface ResultsPage {
   items: Record<string, unknown>[]
   total: number
+  original_total?: number
 }
 const fieldLabels: Record<string, string> = {
   id: '记录编号',
+  identical_count: '相同文案原帖数（含本帖）',
   title: '标题',
   desc: '正文',
   content: '正文',
@@ -60,9 +62,17 @@ const fieldLabels: Record<string, string> = {
   publish_time: '发布时间',
   tag_list: '标签',
   image_list: '图片列表',
+  image_object_keys: 'MinIO 图片 Key',
+  video_preview_key: 'MinIO 视频预览图 Key',
+  video_preview_source: '视频预览图来源',
+  media_status: '图片存储状态',
+  media_updated_at: '图片更新时间',
   video_url: '视频链接',
   add_ts: '首次采集时间',
-  last_modify_ts: '最近采集时间',
+  last_modify_ts: '最近变更时间',
+  lead_status: '线索状态',
+  withdrawn: '原帖撤回',
+  content_version: '内容版本',
   last_update_time: '内容更新时间',
   parent_comment_id: '父评论 ID',
   sub_comment_count: '子评论数',
@@ -73,9 +83,78 @@ const regionSources: Record<string, string> = {
   content: '内容文本提及',
   ip_location: 'IP 属地',
 }
+const leadStates: Record<string, string> = {
+  pending: '待核实', review: '疑似已认领', verified: '已核实有效', resolved: '已解决', dismissed: '已排除', withdrawn: '已撤回',
+}
+
+interface Revision {
+  version: number
+  status: string
+  reason: string
+  changed_at: string
+  response_id?: string
+  fields: string[]
+}
+
+function LeadReview({ platform, row, update }: {
+  platform: string
+  row: Record<string, unknown>
+  update: (row: Record<string, unknown>) => void
+}) {
+  const query = useQueryClient()
+  const path = `/leads/${platform}/${row.id}`
+  const [status, setStatus] = useState('')
+  const [reason, setReason] = useState('')
+  const history = useQuery({ queryKey: ['lead-history', path, row.content_version],
+    queryFn: async () => (await api.get<{ version: number; items: Revision[] }>(`${path}/history`)).data })
+  const review = useMutation({
+    mutationFn: async () => (await api.post(`${path}/review`, { version: row.content_version, status, reason: reason.trim() })).data,
+    onSuccess: result => {
+      update({ ...row, lead_status: result.status, content_version: result.version, withdrawn: result.withdrawn, last_modify_ts: result.last_modify_ts })
+      setReason('')
+      setStatus('')
+      query.invalidateQueries({ queryKey: ['records'] })
+      query.invalidateQueries({ queryKey: ['keyword-yield'] })
+    },
+  })
+  const stale = history.data && history.data.version !== row.content_version
+  return <section className="config-summary lead-review">
+    <strong>线索复核 · {leadStates[String(row.lead_status)]} · 版本 {String(row.content_version)}</strong>
+    <div className="task-actions">
+      <select aria-label="复核结论" value={status} onChange={event => setStatus(event.target.value)}>
+        <option value="">选择复核结论</option>
+        {Object.entries(leadStates).filter(([key]) => key !== 'review' && key !== row.lead_status).map(([key, name]) =>
+          <option key={key} value={key}>{name}</option>)}
+      </select>
+      <input aria-label="复核依据" value={reason} maxLength={500} placeholder="填写复核依据" onChange={event => setReason(event.target.value)} />
+      <button className="primary" disabled={!history.data || stale || !status || !reason.trim() || review.isPending}
+        onClick={() => review.mutate()}>保存复核</button>
+    </div>
+    {['resolved', 'dismissed', 'withdrawn'].includes(status) && <small>业务端同步后将关闭这条线索的公开详情和媒体。</small>}
+    {status && ['resolved', 'dismissed', 'withdrawn'].includes(String(row.lead_status)) && ['pending', 'verified'].includes(status) &&
+      <small>同步后这条线索可恢复展示，运营隐藏设置仍生效。</small>}
+    {stale && <p role="alert">内容有更新，请重新打开详情核对。</p>}
+    {(review.error || history.error) && <p role="alert">{errorText(review.error || history.error)}</p>}
+    {!!history.data?.items.length && <details><summary>最近变更记录</summary>
+      {history.data.items.map(item => <p key={item.version}>
+        {new Date(item.changed_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} · 版本 {item.version} · {leadStates[item.status]} · {item.reason}
+        <small>{item.fields.map(field => fieldLabels[field] || field).join('、')}{item.response_id && ` · 响应 ${item.response_id}`}</small>
+      </p>)}
+    </details>}
+  </section>
+}
+
 function displayValue(key: string, value: unknown) {
+  if (key === 'lead_status') return leadStates[String(value)] || String(value)
+  if (key === 'withdrawn') return value ? '是' : '否'
   if (['province', 'city', 'region_source'].includes(key) && !value) return '未识别'
   if (value === null || value === undefined || value === '') return '—'
+  if (key === 'image_object_keys' && Array.isArray(value)) return value.join('、') || '—'
+  if (key === 'video_preview_source') return value === 'first_frame' ? '平台首帧' : '静态封面'
+  if (key === 'media_status') {
+    const states: Record<string, string> = { ready: '已保存', pending: '待保存', partial: '已部分保存', missing: '缺少可用图片', failed: '上传失败', expired: '授权已变化', none: '无图片' }
+    return states[String(value)] ?? String(value)
+  }
   if (key === 'region_source') return regionSources[String(value)] || String(value)
   if (
     [
@@ -83,6 +162,7 @@ function displayValue(key: string, value: unknown) {
       'create_time',
       'add_ts',
       'last_modify_ts',
+      'media_updated_at',
       'last_update_time',
     ].includes(key) &&
     Number(value)
@@ -111,6 +191,10 @@ export function Results({
     [offset, setOffset] = useState(0)
   const [province, setProvince] = useState('')
   const [city, setCity] = useState('')
+  const [leadStatus, setLeadStatus] = useState('')
+  const [deduplicate, setDeduplicate] = useState(true)
+  const hasLeads = kind === 'content' && ['xhs', 'dy', 'wb'].includes(platform)
+  const canDeduplicate = hasLeads || (kind === 'content' && platform === 'tieba')
   const [rawOpen, setRawOpen] = useState(false)
   const managedPlatform = caps.some((capability) => capability.platform === platform)
   const platformChoices = [
@@ -152,6 +236,7 @@ export function Results({
     refetchInterval: 5000,
   })
   const params = new URLSearchParams({ kind, platform })
+  if (hasLeads && leadStatus) params.set('lead_status', leadStatus)
   if (keyword) params.set('keyword', keyword)
   if (account) params.set('account_id', account)
   if (province) params.set('province', province)
@@ -166,6 +251,7 @@ export function Results({
     )).data,
     refetchInterval: 15000,
   })
+  if (canDeduplicate && deduplicate) params.set('deduplicate', 'true')
   const uri =
     (task ? `/tasks/${task}/results` : '/data/records') +
     '?' +
@@ -223,6 +309,7 @@ export function Results({
             value={platform}
             onChange={(e) => {
               setPlatform(e.target.value)
+              setLeadStatus('')
               setTask('')
               setAccount('')
               setKind('content')
@@ -290,6 +377,12 @@ export function Results({
             placeholder="来源关键词、标题或正文"
           />
         </label>
+        {hasLeads && <label>线索状态
+          <select value={leadStatus} onChange={event => { setLeadStatus(event.target.value); setOffset(0) }}>
+            <option value="">全部状态</option>
+            {Object.entries(leadStates).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>}
         <label>
           省份
           <select value={province} onChange={(e) => {
@@ -337,8 +430,18 @@ export function Results({
             </button>
           ))}
         </div>
+        {canDeduplicate && (
+          <label className="task-checks" title="标题和正文完全相同的原帖仅显示一条，导出与列表一致。取消勾选可查看所有原帖。">
+            <input type="checkbox" checked={deduplicate} onChange={event => {
+              setDeduplicate(event.target.checked)
+              setOffset(0)
+            }} />
+            合并相同文案
+          </label>
+        )}
         <span className="muted">
           {page.data ? `${page.data.total.toLocaleString()} 条记录` : '查询中…'}
+          {page.data?.original_total !== undefined && ` · 原帖 ${page.data.original_total.toLocaleString()} 条`}
         </span>
         <div className="task-actions">
           <button
@@ -443,6 +546,8 @@ export function Results({
                       {String(
                         row.comment_id || row.note_id || row.aweme_id || row.video_id || row.content_id || row.dynamic_id || '',
                       )}
+                      {hasLeads && ` · ${displayValue('lead_status', row.lead_status)}`}
+                      {Number(row.identical_count) > 1 && ` · 同文 ${row.identical_count} 条`}
                     </small>
                   </td>
                   <td>{String(row.nickname || row.user_nickname || '—')}</td>
@@ -529,6 +634,7 @@ export function Results({
       {rawOpen && <RawResponses platform={platform} task={task} onClose={() => setRawOpen(false)} />}
       {preview && (
         <Modal title="数据详情" wide onClose={() => setPreview(undefined)}>
+          {hasLeads && <LeadReview platform={platform} row={preview} update={setPreview} />}
           <div className="record-region" aria-label="地区标记">
             <div><small>省份</small><strong>{displayValue('province', preview.province)}</strong></div>
             <div><small>城市</small><strong>{preview.region_source === 'ip_location' && !preview.city ? '属地仅到省级' : displayValue('city', preview.city)}</strong></div>

@@ -5,7 +5,7 @@ import json
 from sqlalchemy import delete, select
 
 from database import task_models as m
-from .task_store import public, report, stored_counts, task_view
+from .task_store import report, stored_counts, task_view, utcnow
 
 
 async def switch_account(repo, task_id, request):
@@ -34,8 +34,13 @@ async def switch_account(repo, task_id, request):
             raise ValueError("账号不存在或平台不匹配")
         if account.risk_state != "clear":
             raise ValueError("新账号存在未处理的风险事件，请在账号中心确认")
+        if account.cooldown_until and account.cooldown_until > utcnow():
+            raise ValueError("新账号仍在限频等待期")
+        from .source_control import members, task_block
+        if reason := await task_block(db, task, account_ids=[account.account_id]):
+            raise ValueError(reason)
         if await db.scalar(select(m.CrawlerTaskShard.shard_id).where(
-            m.CrawlerTaskShard.account_id == account.account_id,
+            m.CrawlerTaskShard.account_id.in_(await members(db, account)),
             m.CrawlerTaskShard.lease_token.is_not(None)
         ).limit(1)):
             raise ValueError("新账号正在使用中，请等待其任务退出")
@@ -43,19 +48,27 @@ async def switch_account(repo, task_id, request):
             "shard_id", "target_index", "status", "current_page", "current_offset", "account_id"
         )} for s in shards]
         old_accounts = json.loads(task.account_ids_json)
+        if old_accounts == [account.account_id]:
+            raise ValueError("请选择与当前任务不同的账号")
         start_page = json.loads(task.storage_json)["start_page"]
         unfinished = [s for s in shards if s.status not in ("completed", "skipped")]
         await db.execute(delete(m.CrawlerCheckpoint).where(
             m.CrawlerCheckpoint.shard_id.in_([s.shard_id for s in unfinished]),
-            m.CrawlerCheckpoint.boundary.not_in(("detail", "verification")),
+            m.CrawlerCheckpoint.boundary.not_in(("detail", "verification", "comments", "replies", "account_switch")),
         ))
         # The incident remains auditable, but its closed browser cannot be reused by a new account.
         markers = await db.scalars(select(m.CrawlerCheckpoint).where(
             m.CrawlerCheckpoint.shard_id.in_([s.shard_id for s in unfinished]),
-            m.CrawlerCheckpoint.boundary == "verification",
+            m.CrawlerCheckpoint.boundary.in_(("verification", "comments", "replies")),
         ))
         for marker in markers:
             state = json.loads(marker.payload_json)
+            if marker.boundary != "verification":
+                if state.get("done"):
+                    marker.payload_json = json.dumps({"done": True})
+                else:
+                    await db.delete(marker)
+                continue
             state.update(phase="closed", requested=False, message="账号已切换，原验证会话已关闭")
             marker.payload_json = json.dumps(state, ensure_ascii=False)
         for shard in unfinished:
@@ -63,7 +76,12 @@ async def switch_account(repo, task_id, request):
             shard.current_page, shard.current_offset = start_page, 0
             shard.current_cursor = shard.current_since_id = shard.current_search_id = None
             shard.last_error = shard.next_run_at = None
-            from database.task_mapping import scope_key
+        # Every future round must also discard target metadata tied to the old account.
+        from database.task_mapping import scope_key
+        await db.execute(delete(m.CrawlerCheckpoint).where(
+            m.CrawlerCheckpoint.task_id == task_id, m.CrawlerCheckpoint.boundary == "account_switch",
+        ))
+        for shard in shards:
             db.add(m.CrawlerCheckpoint(task_id=task_id, shard_id=shard.shard_id,
                 boundary="account_switch", scope=scope_key("account_switch", ""),
                 payload_json=json.dumps({"account_id": account.account_id, "refresh_target_session": True})))

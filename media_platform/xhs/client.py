@@ -40,6 +40,7 @@ from database import task_mapping as managed
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools.request_guard import manual_confirmation
 
 if TYPE_CHECKING:
     from proxy.proxy_ip_pool import ProxyIpPool
@@ -171,6 +172,9 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 # Stop queued calls before they can reopen a failed verification session.
                 if managed.active():
                     self.access_error = exc
+                    from api.services.browser_verification import VerificationClosed
+                    if isinstance(exc, (VerificationClosed, AccountCoolingDown)):
+                        raise
                     await managed.boundary()
                     state = "login_expired" if isinstance(exc, AuthenticationError) else "access_check"
                     await self.request_guard.record(state, "平台访问受限，请检查账号通知与原始响应", status=getattr(exc, "status_code", None))
@@ -204,10 +208,12 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         elif "Cookie" in kwargs.get("headers", {}):
             kwargs["headers"] = {**kwargs["headers"], "Cookie": self.headers.get("Cookie", "")}
         response = await self.request_guard.send(self, "xhs", method, url, client_factory=make_async_client, **kwargs)
-        if response.status_code == 429:
-            await self.request_guard.limited(response.headers.get("retry-after"))
         self._check_access_status(response.status_code, response.headers)
         self.check_verification_html(response.text)
+        if not 200 <= response.status_code < 300:
+            if managed.active():
+                await self.request_guard.classify(response)
+            raise DataFetchError("小红书未返回有效业务响应")
 
         response_data: Optional[Dict] = None
         try:
@@ -229,13 +235,40 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 f"XHS account security restriction, code: {self.SECURITY_LIMIT_CODE}"
             )
 
+        if response_data is not None:
+            await self.request_guard.classify(response)
         if return_response:
             return response.text
-        data: Dict = response_data if response_data is not None else response.json()
-        if data["success"]:
-            return data.get("data", data.get("success", {}))
+        data = response_data
+        if not isinstance(data, dict):
+            raise DataFetchError("小红书响应缺少业务状态")
+        if data.get("success") is True:
+            result = data.get("data", True)
+            if managed.active() and response_code not in ("", "0"):
+                raise DataFetchError("小红书返回异常业务码")
+            if managed.active() or manual_confirmation.get():
+                path = url.split("?", 1)[0]
+                if not isinstance(result, dict):
+                    raise DataFetchError("原请求缺少业务数据")
+                if path.endswith("/feed"):
+                    items = result.get("items")
+                    if not isinstance(items, list) or (items and not isinstance(items[0], dict)):
+                        raise DataFetchError("小红书详情缺少结果列表")
+                    if manual_confirmation.get() and not items:
+                        raise DataFetchError("原请求未返回目标笔记")
+                    expected = json.loads(kwargs.get("data") or "{}").get("source_note_id")
+                    card = items[0].get("note_card") if items else None
+                    if items and (not isinstance(card, dict) or not expected or card.get("note_id") != expected):
+                        raise DataFetchError("原请求未返回目标笔记")
+                elif path.endswith("/search/notes") and not isinstance(result.get("items"), list):
+                    raise DataFetchError("原搜索未返回笔记列表")
+                elif "/comment/" in path and not isinstance(result.get("comments"), list):
+                    raise DataFetchError("原请求未返回评论列表")
+                elif path.endswith("/user_posted") and not isinstance(result.get("notes"), list):
+                    raise DataFetchError("原请求未返回作者笔记列表")
+            return result
         # IP_ERROR_CODE / SECURITY_LIMIT_CODE are already handled above, before return_response.
-        elif data["code"] in (self.NOTE_NOT_FOUND_CODE, self.NOTE_ABNORMAL_CODE):
+        elif data.get("code") in (self.NOTE_NOT_FOUND_CODE, self.NOTE_ABNORMAL_CODE):
             raise NoteNotFoundError(f"Note not found or abnormal, code: {data['code']}")
         else:
             err_msg = data.get("msg", None) or f"{response.text}"
@@ -312,24 +345,34 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             headers = dict(await self._pre_headers(uri, params={}))
             response = await self.request_guard.send(self, "xhs", "GET", f"{self._host}{uri}",
                 headers=headers, client_factory=make_async_client)
-            if response.status_code == 429:
-                await self.request_guard.limited(response.headers.get("retry-after"))
             if response.status_code == 401:
                 return None
             self._check_access_status(response.status_code, response.headers)
             if response.status_code == 200:
                 self.check_verification_html(response.text)
-                payload = response.json()
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise DataFetchError("登录检查响应无法解析") from exc
+                if not isinstance(payload, dict):
+                    raise DataFetchError("登录检查缺少业务状态")
                 if str(payload.get("code")) == str(self.IP_ERROR_CODE):
                     raise IPBlockError(self.IP_ERROR_STR)
                 if str(payload.get("code")) == str(self.SECURITY_LIMIT_CODE):
                     raise PlatformAccessError("XHS account security restriction, code: 300011")
+                await self.request_guard.classify(response)
+                if manual_confirmation.get() and (
+                    payload.get("success") is not True or (payload.get("data") or {}).get("result", {}).get("success") is not True
+                ):
+                    raise DataFetchError("账号登录状态尚未确认")
                 if not payload.get("success"):
                     utils.logger.warning(
                         "[XiaoHongShuClient.query_self] Login check rejected: "
                         f"code={payload.get('code')}, msg={payload.get('msg', '')}"
                     )
                 return payload
+            if managed.active():
+                raise DataFetchError("登录检查未返回有效响应")
             utils.logger.warning(
                 f"[XiaoHongShuClient.query_self] Login check HTTP status: {response.status_code}"
             )
@@ -456,36 +499,39 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
     async def get_share_metadata(self, note_id: str, source: str, token: str) -> Dict:
         async def original_request():
             return await self._get_share_metadata_once(note_id, source, token)
-        return await self._recover_request(
+        result = await self._recover_request(
             original_request, "GET", f"{self._domain}/discovery/item/{note_id}", {}
         )
+        self.last_metadata_matched = result.pop("_matched_note", False)
+        return result
 
     async def _get_share_metadata_once(self, note_id: str, source: str, token: str) -> Dict:
         """Read the mobile share representation using the current first-party session."""
         if self._domain != "https://www.xiaohongshu.com" or not re.fullmatch(r"[0-9a-f]{24}", note_id):
             return {}
-        await managed.boundary()
+        await self.request_guard.before_request("xhs", "metadata")
         params = {k: v for k, v in (("xsec_source", source), ("xsec_token", token)) if v}
         try:
             response = await self.playwright_page.request.get(
                 f"{self._domain}/discovery/item/{note_id}",
                 params=params,
-                headers={"Accept": "text/html", "User-Agent": "MediaCrawler/1.0 (Android; Mobile)"},
+                headers={"Accept": "text/html"},
                 max_redirects=0,
                 timeout=min(self.timeout, 12) * 1000,
             )
         except PlaywrightError:
             return {}
         try:
-            await raw_archive.capture_playwright("xhs", "GET", f"{self._domain}/discovery/item/{note_id}", response)
-            if response.status == 429:
-                await self.request_guard.limited(response.headers.get("retry-after"))
+            await self.request_guard.archive_response(
+                raw_archive.capture_playwright("xhs", "GET", f"{self._domain}/discovery/item/{note_id}", response),
+                response.status, response.headers,
+            )
             self._check_access_status(response.status, response.headers)
             if response.status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
                 return {}
             text = await response.text()
             self.check_verification_html(text)
-            return extract_share_metadata(note_id, text)
+            return extract_share_metadata(note_id, text, include_match=True)
         except PlaywrightError:
             return {}
         finally:
@@ -572,20 +618,24 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         comments_has_more = True
         state = await managed.progress("comments",note_id)
         comments_has_more = not state.get("done")
-        if managed.active() and (await managed.full("comment") or not await managed.admitted(note_id)): return []
+        if managed.active() and (await managed.full("comment", note_id) or not await managed.admitted(note_id)): return []
         comments_cursor = state.get("cursor", "")
+        progress = managed.PageProgress(comments_cursor)
         while comments_has_more and len(result) < max_count:
             comments_res = await self.get_note_comments(
                 note_id=note_id, xsec_token=xsec_token, cursor=comments_cursor
             )
             comments_has_more = comments_res.get("has_more", False)
             comments_cursor = comments_res.get("cursor", "")
-            if "comments" not in comments_res:
+            if not isinstance(comments_res.get("comments"), list):
+                if managed.active():
+                    raise DataFetchError("评论响应缺少列表")
                 utils.logger.info(
                     f"[XiaoHongShuClient.get_note_all_comments] No 'comments' key found in response: {comments_res}"
                 )
                 break
             comments = comments_res["comments"]
+            progress.check((item.get("id") for item in comments), cursor=comments_cursor, more=comments_has_more)
             if len(result) + len(comments) > max_count:
                 comments = comments[: max_count - len(result)]
             if callback:
@@ -600,7 +650,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             )
             result.extend(sub_comments)
             await managed.checkpoint("comments",note_id,cursor=comments_cursor,done=not comments_has_more)
-            if await managed.full("comment"): break
+            if await managed.full("comment", note_id): break
         return result
 
     async def get_comments_all_sub_comments(
@@ -644,7 +694,8 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
 
                 state = await managed.progress("replies",root_comment_id)
                 sub_comment_cursor = state.get("cursor",sub_comment_cursor)
-                while sub_comment_has_more and not state.get("done") and not await managed.full("comment"):
+                replies = managed.PageProgress(sub_comment_cursor)
+                while sub_comment_has_more and not state.get("done") and not await managed.full("comment", note_id):
                     try:
                         comments_res = await self.get_note_sub_comments(
                             note_id=note_id,
@@ -655,18 +706,23 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                         )
 
                         if comments_res is None:
+                            if managed.active():
+                                raise DataFetchError("回复响应为空")
                             utils.logger.info(
                                 f"[XiaoHongShuClient.get_comments_all_sub_comments] No response found for note_id: {note_id}"
                             )
                             break
                         sub_comment_has_more = comments_res.get("has_more", False)
                         sub_comment_cursor = comments_res.get("cursor", "")
-                        if "comments" not in comments_res:
+                        if not isinstance(comments_res.get("comments"), list):
+                            if managed.active():
+                                raise DataFetchError("回复响应缺少列表")
                             utils.logger.info(
                                 f"[XiaoHongShuClient.get_comments_all_sub_comments] No 'comments' key found in response: {comments_res}"
                             )
                             break
                         comments = comments_res["comments"]
+                        replies.check((item.get("id") for item in comments), cursor=sub_comment_cursor, more=sub_comment_has_more)
                         if callback:
                             await callback(note_id, comments)
                         await asyncio.sleep(crawl_interval)
@@ -776,10 +832,13 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         state = await managed.progress("creator")
         notes_has_more = not state.get("done")
         notes_cursor = state.get("cursor", "")
+        progress = managed.PageProgress(notes_cursor)
         while notes_has_more and (managed.active() or len(result) < config.CRAWLER_MAX_NOTES_COUNT):
             notes_res = await self.get_notes_by_creator(
                 user_id, notes_cursor, xsec_token=xsec_token, xsec_source=xsec_source
             )
+            if managed.active() and (not notes_res or not isinstance(notes_res.get("notes"), list)):
+                raise DataFetchError("作者响应缺少笔记列表")
             if not notes_res:
                 utils.logger.error(
                     f"[XiaoHongShuClient.get_notes_by_creator] The current creator may have been banned by xhs, so they cannot access the data."
@@ -795,6 +854,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 break
 
             notes = notes_res["notes"]
+            progress.check((item.get("note_id") for item in notes), cursor=notes_cursor, more=notes_has_more)
             utils.logger.info(
                 f"[XiaoHongShuClient.get_all_notes_by_creator] got user_id:{user_id} notes len : {len(notes)}"
             )

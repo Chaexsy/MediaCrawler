@@ -9,6 +9,183 @@ from api.services.task_store import TaskRepository
 from api.services.task_service import TaskService
 from api.schemas.tasks import TaskCreateRequest
 
+pytestmark = pytest.mark.usefixtures("authorized_test_accounts")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture")
+async def test_mysql_aliases_share_one_lease_and_one_daily_request_across_processes(monkeypatch):
+    from database import task_models as m
+    from database import task_mapping as ctx
+    from api.services import task_store
+    from sqlalchemy import select
+
+    repo, other = TaskRepository(), TaskRepository()
+    assert not repo.sqlite
+    monkeypatch.setattr(task_store, "_repo", repo)
+    group = str(uuid4())
+    async with repo.write() as db:
+        from datetime import datetime
+        db.add(m.CrawlerSource(source_id=group, platform="dy", subject=group, application="test",
+            purpose="offline", evidence="fixture", retention="fixture", display_scope="fixture",
+            operations_json='["search", "login"]', expires_at=datetime(2099, 1, 1), enabled=True, daily_budget=1))
+        accounts = [repo.new_account("QA", "dy", "qrcode") for _ in range(2)]
+        for account in accounts:
+            account.source_id = group
+            db.add(account)
+    tasks = [await TaskService(repo).create(TaskCreateRequest(platform="dy", targets=["qa", "queued"],
+             account_ids=[a.account_id], enable_comments=False)) for a in accounts]
+    for task in tasks:
+        await repo.action(task["task_id"], "start")
+    claims = await asyncio.gather(repo.claim_shard("group1"), other.claim_shard("group2"))
+    try:
+        claim, = [c for c in claims if c]
+        script = """
+import asyncio
+from api.services.task_store import get_task_repository
+from database.task_mapping import BoundaryExit
+from tools.request_guard import RequestGuard
+async def run():
+    try:
+        await RequestGuard().before_request('dy', 'search')
+        return 0
+    except BoundaryExit as exc:
+        assert exc.outcome == 'source_budget'
+        return 42
+    finally:
+        await get_task_repository().close()
+raise SystemExit(asyncio.run(run()))
+"""
+        workers = await asyncio.gather(*(asyncio.create_subprocess_exec(sys.executable, "-c", script,
+            env={**os.environ, "MEDIACRAWLER_LEASE": claim["lease_token"]}) for _ in range(2)))
+        assert sorted(await asyncio.gather(*(p.wait() for p in workers))) == [0, 42]
+        # The second worker must not cancel the in-flight response on the first task.
+        assert await other.claim_shard("available") is None
+        assert (await other.get_task(claim["task_id"]))["status"] == "running"
+        monkeypatch.setenv("MEDIACRAWLER_LEASE", claim["lease_token"])
+        assert await ctx.save("dy", {"aweme_id": group})
+        assert (await other.get_task(claim["task_id"]))["stored_content_count"] == 1
+        await repo.finish(claim["lease_token"], "completed")
+        assert await other.claim_shard("group2") is None
+        async with repo.sessions() as db:
+            assert (await db.get(m.CrawlerSource, group)).used == 1
+            assert (await db.scalars(select(m.CrawlerRequestUsage.attempts).where(
+                m.CrawlerRequestUsage.source_id == group))).one() == 1
+        assert {(await repo.get_task(t["task_id"]))["status"] for t in tasks} == {"paused"}
+    finally:
+        for claim in claims:
+            if claim:
+                await repo.finish(claim["lease_token"], "stopped")
+        for task in tasks:
+            await repo.action(task["task_id"], "stop")
+        await asyncio.gather(repo.close(), other.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture")
+async def test_mysql_next_round_and_lost_verification_lease(monkeypatch):
+    from datetime import timedelta
+    from api.services import account_risk, task_store
+    from api.services.account_switch import switch_account
+    from api.services.browser_verification import verification_state
+    from database import task_models as m
+    from tests.test_browser_accounts import account, request
+
+    repo, other = TaskRepository(), TaskRepository()
+    monkeypatch.setattr(task_store, "_repo", repo)
+    try:
+        task = await TaskService(repo).create(TaskCreateRequest(
+            platform="wb", targets=["one", "two"], schedule_interval_minutes=5,
+        ))
+        tid = task["task_id"]
+        await repo.action(tid, "start")
+        first = await repo.claim_shard("mysql-original")
+        await repo.finish(first["lease_token"], "completed")
+        paused = await repo.action(tid, "pause")
+        replacement = await account(repo, "wb")
+        await switch_account(repo, tid, request(paused, replacement.account_id))
+        await repo.action(tid, "resume")
+        second = await other.claim_shard("mysql-new")
+        assert second["account_id"] == replacement.account_id
+        await other.finish(second["lease_token"], "completed")
+        async with repo.write() as db:
+            (await db.get(m.CrawlerTask, tid)).next_run_at = task_store.utcnow() - timedelta(seconds=1)
+        assert await other.enqueue_scheduled() == [tid]
+        current = await repo.claim_shard("mysql-round-two")
+        assert current["shard_id"] == first["shard_id"] and current["account_id"] == replacement.account_id
+        monkeypatch.setenv("MEDIACRAWLER_LEASE", current["lease_token"])
+        event = await account_risk.record(repo, replacement.account_id, "verification", "待人工处理",
+            task_id=tid, shard_id=current["shard_id"], retain_session=True)
+        await verification_state("awaiting_human", risk_event_id=event)
+        async with repo.write() as db:
+            row = await db.get(m.CrawlerTaskShard, current["shard_id"])
+            row.heartbeat_at = task_store.utcnow() - timedelta(minutes=1)
+        assert await other.reap_expired() == 1
+        await repo.finish(current["lease_token"], "completed")
+        result = await other.get_task(tid)
+        assert result["risk_blocked"] and result["status"] == "paused" and not result["next_run_at"]
+        assert result["shards"][0]["verification"]["phase"] == "closed"
+        assert await other.claim_shard("mysql-late") is None
+    finally:
+        await repo.close()
+        await other.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture")
+@pytest.mark.parametrize("budget", [1, None])
+async def test_mysql_two_worker_processes_share_last_request_slot(budget):
+    repo = TaskRepository()
+    assert not repo.sqlite
+    async with repo.write() as db:
+        accounts = [repo.new_account("Budget QA", "dy", "qrcode") for _ in range(2)]
+        db.add_all(accounts)
+    task = await TaskService(repo).create(TaskCreateRequest(
+        platform="dy", targets=["first", "second"], request_budget=budget,
+        account_ids=[account.account_id for account in accounts],
+    ))
+    tid = task["task_id"]
+    await repo.action(tid, "start")
+    claims = await asyncio.gather(repo.claim_shard("budget-1"), repo.claim_shard("budget-2"))
+    script = """
+import asyncio
+from api.services.task_store import get_task_repository
+from database.task_mapping import BoundaryExit
+from tools.request_guard import RequestGuard
+
+async def main():
+    try:
+        await RequestGuard().before_request('dy')
+        return 0
+    except BoundaryExit as exc:
+        assert exc.outcome == 'budget'
+        return 37
+    finally:
+        await get_task_repository().close()
+
+raise SystemExit(asyncio.run(main()))
+"""
+    try:
+        assert all(claims) and claims[0]["account_id"] != claims[1]["account_id"]
+        processes = await asyncio.gather(*(
+            asyncio.create_subprocess_exec(sys.executable, "-c", script,
+                env={**os.environ, "MEDIACRAWLER_LEASE": claim["lease_token"]})
+            for claim in claims
+        ))
+        statuses = await asyncio.gather(*(process.wait() for process in processes))
+        from api.services.collection_diagnostics import usage_history, task_usage
+        expected = 1 if budget else 2
+        assert sorted(statuses) == ([0, 37] if budget else [0, 0])
+        assert (await repo.get_task(tid))["requests_used"] == expected
+        assert (await usage_history(repo, tid))["items"][0]["requests_used"] == expected
+        assert sum(row["attempts"] for row in (await task_usage(repo, tid, 1))["items"]) == expected
+    finally:
+        await repo.action(tid, "stop")
+        for claim in claims:
+            if claim:
+                await repo.finish(claim["lease_token"], "stopped")
+        await repo.close()
+
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture")
@@ -157,6 +334,81 @@ asyncio.run(main())
     finally:
         for c in claims:
             await repo.finish(c["lease_token"], "completed")
+        await repo.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture"
+)
+async def test_two_workers_share_identical_image_and_keep_both_post_ids(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    from api.services import task_results
+
+    repo = TaskRepository()
+    assert not repo.sqlite
+    monkeypatch.setenv("MEDIACRAWLER_SESSION_KEY", Fernet.generate_key().decode())
+    async with repo.write() as db:
+        accounts = [repo.new_account("media", "xhs", "qrcode") for _ in range(2)]
+        db.add_all(accounts)
+    task = await TaskService(repo).create(TaskCreateRequest(
+        platform="xhs", targets=["a", "b"], enable_media=True, account_ids=[a.account_id for a in accounts]))
+    tid = task["task_id"]
+    await repo.action(tid, "start")
+    claims = [await repo.claim_shard(f"media-{i}") for i in range(2)]
+    script = """
+import asyncio, sys, time
+from pathlib import Path
+from unittest.mock import AsyncMock
+from api.services import media_store
+from api.services.task_store import get_task_repository
+from database import task_mapping as ctx
+from tests.test_runs_media import Bucket, png
+
+directory, identity = Path(sys.argv[1]), sys.argv[2]
+class SharedBucket(Bucket):
+    def put_object(self, bucket, key, stream, length, **kwargs):
+        time.sleep(0.5)
+        with (directory / Path(key).name).open('xb') as output:
+            output.write(stream.read())
+        (directory / (identity + '.put')).touch()
+
+    def stat_object(self, bucket, key):
+        path = directory / Path(key).name
+        if path.is_file():
+            self.data[key] = path.read_bytes()
+        return super().stat_object(bucket, key)
+
+async def run():
+    media_store.client = SharedBucket
+    media_store.fetch_image = AsyncMock(return_value=('image', png('green'), 'png'))
+    try:
+        assert await ctx.save('xhs', {'note_id': identity, 'desc': 'same text',
+            '_media_raw': {'image_list': [{'url': 'https://img.xhscdn.com/' + identity}]}})
+        await media_store.drain(lambda: None)
+    finally:
+        await get_task_repository().close()
+asyncio.run(run())
+"""
+    try:
+        assert all(claims)
+        processes = await asyncio.gather(*(asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, str(tmp_path), str(uuid4()),
+            env={**os.environ, "CRAWLER_MEDIA_MIN_FREE_GIB": "0", "MEDIACRAWLER_LEASE": claim["lease_token"]},
+        ) for claim in claims))
+        assert await asyncio.gather(*(process.wait() for process in processes)) == [0, 0]
+        assert len(list(tmp_path.glob("*.put"))) == len(list(tmp_path.glob("*.png"))) == 1
+        raw, _ = task_results.statement("xhs", "content", tid)
+        first, second = (await task_results.results(repo, raw, 20, 0))["items"]
+        assert first["note_id"] != second["note_id"]
+        assert first["image_object_keys"] == second["image_object_keys"] and len(first["image_object_keys"]) == 1
+        grouped, _ = task_results.statement("xhs", "content", tid, keyword="same", deduplicate=True)
+        page = await task_results.results(repo, grouped, 20, 0)
+        assert (page["total"], page["original_total"], page["items"][0]["identical_count"]) == (1, 2, 2)
+    finally:
+        for claim in claims:
+            if claim:
+                await repo.finish(claim["lease_token"], "completed")
         await repo.close()
 
 

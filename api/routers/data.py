@@ -128,7 +128,8 @@ async def preview_image(file_path: str):
         or hidden_file(file_path, await pending_cleanup())
     ):
         raise HTTPException(404, "图片不存在")
-    return FileResponse(path, headers={"X-Content-Type-Options": "nosniff"})
+    mime = "image/" + path.suffix.lower().lstrip(".").replace("jpg", "jpeg")
+    return FileResponse(path, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/files/{file_path:path}")

@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MediaCrawler 多平台采集系统架构与访问控制</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500&amp;family=Instrument+Serif&amp;display=swap">
+  <style>
+    :root {
+      --paper: #f5f5f5;
+      --ink: #2d3142;
+      --muted: #4f5d75;
+      --soft: #5a6580;
+      --accent: #bf4520;
+      --link: #2e5aa8;
+      --rule: rgba(45, 49, 66, .12);
+      --sans: Geist, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+      --serif: 'Instrument Serif', 'Noto Serif SC', 'Songti SC', SimSun, serif;
+      --mono: 'Geist Mono', Consolas, 'Liberation Mono', monospace;
+    }
+    * { box-sizing: border-box; }
+    body, figure, p, h1, h2 { margin: 0; }
+    body { color: var(--ink); background: var(--paper); font: 15px/1.65 var(--sans); }
+    main { width: 100%; max-width: 1440px; margin: auto; padding: 28px 0 40px; }
+    header, figcaption, footer { margin-inline: 3.125%; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    h1, h2 { font: 400 40px/1.25 var(--serif); letter-spacing: -.025em; }
+    h1 span { margin-right: .35em; }
+    .stamp, footer { font: 500 12px/1.6 var(--mono); color: var(--muted); }
+    .stamp { margin-bottom: 8px; letter-spacing: .055em; }
+    .lead { color: var(--muted); margin-top: 8px; }
+    a { color: var(--link); font-size: 14px; text-underline-offset: 5px; white-space: nowrap; }
+    a:hover { text-decoration-thickness: 2px; }
+    header nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 20px; }
+    .drilldown { cursor: pointer; }
+    .drilldown .jump { fill: var(--link); font-weight: 600; text-decoration: underline; }
+    .drilldown:is(:hover, :focus-visible) .service { fill: #f6f9ff; stroke: var(--link); stroke-width: 2; }
+    :focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+    section + section { padding-top: 44px; margin-top: 36px; border-top: 1px solid var(--ink); }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { display: block; width: 100%; min-width: 1280px; }
+    svg text { font: 500 12px var(--sans); fill: var(--muted); }
+    .name { font: 600 16px var(--sans); fill: var(--ink); }
+    .code { font: 400 12px var(--mono); }
+    .zone-label { fill: var(--soft); font-size: 14px; font-weight: 600; }
+    .zone { fill: rgba(45,49,66,.018); stroke: #bfc0c0; stroke-dasharray: 5 4; }
+    .paper, .labels rect { fill: var(--paper); }
+    .service { fill: white; stroke: var(--ink); }
+    .store { fill: rgba(45,49,66,.05); stroke: var(--muted); }
+    .client { fill: rgba(79,93,117,.1); stroke: var(--soft); }
+    .outside { fill: rgba(45,49,66,.03); stroke: rgba(45,49,66,.4); }
+    .focus { fill: rgba(191,69,32,.08); stroke: var(--accent); stroke-width: 1.5; }
+    .icon { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .wires { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+    .network { stroke: var(--link); }
+    .secondary { stroke-dasharray: 5 4; stroke-width: 1.25; }
+    .labels text { text-anchor: middle; }
+    .labels .http { fill: var(--link); font: 400 12px var(--mono); }
+    .field { fill: var(--ink); font-weight: 600; }
+    .key { color: var(--accent); }
+    #classes .uml-class .name { text-anchor: middle; }
+    #classes .uml-class .code { font-size: 13px; }
+    #classes .uml-class .rule { stroke: rgba(45,49,66,.24); }
+    #classes .abstract text { font-style: italic; }
+    #classes .uml-note text:not(.name), #classes .legend text { font-size: 14px; }
+    #classes .dependency { stroke-dasharray: 4 3; }
+    figcaption { display: flex; align-items: baseline; gap: 20px; color: var(--muted); font-size: 14px; }
+    figcaption strong { flex: none; font-weight: 600; color: var(--ink); }
+    footer { border-top: 1px solid var(--rule); margin-top: 28px; padding-top: 16px; }
+    @media (max-width: 840px) {
+      main { padding-block: 20px; }
+      header, figcaption { flex-direction: column; align-items: flex-start; gap: 8px; margin-inline: 20px; }
+      header nav { justify-content: flex-start; }
+      h1, h2 { font-size: 30px; }
+      h1 span { display: block; }
+      .stamp, footer { font-size: 11px; }
+    }
+    @page { size: A4 landscape; margin: 10mm; }
+    @media print {
+      body { font-size: 12px; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      main { padding: 0; width: 92%; max-width: none; }
+      header { display: block; }
+      header a, header nav, .jump, footer { display: none; }
+      h1, h2 { font-size: 28px; }
+      .stamp { margin-bottom: 2px; font-size: 10px; }
+      .lead { margin-top: 4px; }
+      section + section { break-before: page; margin-top: 0; padding-top: 0; border: 0; }
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+      figcaption { font-size: 11px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <section id="topology" aria-labelledby="topology-heading">
+    <header>
+      <div>
+        <p class="stamp">BIRDIE RETURN HOME &nbsp; / &nbsp; ECS &nbsp; / &nbsp; 2026-12-14</p>
+        <h1 id="topology-heading"><span>MediaCrawler</span>多平台采集系统架构</h1>
+        <p class="lead">FastAPI 和调度器将手动任务与到期任务写入同一条 MySQL 队列。两个 Worker 各自领取分片，在独立子进程中采集数据。</p>
+      </div>
+      <nav aria-label="架构详图">
+        <a href="#data">三平台数据与媒体路径 ↓</a>
+        <a href="#access">平台请求与访问控制 ↓</a>
+        <a href="#flow">请求流程图 ↓</a>
+        <a href="#sequence">UML 时序图 ↓</a>
+        <a href="#classes">UML 类图 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="ECS 部署拓扑，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-ecs-title mediacrawler-architecture-20261214-ecs-desc">
+          <title id="mediacrawler-architecture-20261214-ecs-title">MediaCrawler 的 ECS 部署与任务调度</title>
+          <desc id="mediacrawler-architecture-20261214-ecs-desc">浏览器经 Nginx 访问 FastAPI，API、调度器和两个 Worker 通过 MySQL 队列协作，Worker 访问平台并将响应归档到共享目录、图片存入 MinIO，API 负责读取和预览。</desc>
+          <defs>
+            <marker id="ecs-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="ecs-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="ecs-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+            <g id="screen" class="icon"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21H16 M12 17V21 M2 7H22"/></g>
+            <g id="gateway" class="icon"><path d="M3 7H21L17 3 M21 17H3L7 21 M8 3V11 M16 13V21"/></g>
+            <g id="server" class="icon"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5H7 M6 17.5H7 M13 6.5H18 M13 17.5H18"/></g>
+            <g id="bucket" class="icon"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5L5 19Q12 24 19 19L21 5 M4 13Q12 17 20 13"/></g>
+            <g id="clock" class="icon"><circle cx="12" cy="12" r="9.5"/><path d="M12 6V12L16 14"/></g>
+            <g id="database" class="icon"><ellipse cx="12" cy="5" rx="9" ry="3.25"/><path d="M3 5V19C3 23 21 23 21 19V5 M3 12C3 16 21 16 21 12"/></g>
+            <g id="folder" class="icon"><path d="M2 18V6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z M2 10H22"/></g>
+            <g id="globe" class="icon"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12H22"/></g>
+            <g id="worker" class="icon"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2V5 M15 2V5 M9 19V22 M15 19V22 M2 9H5 M2 15H5 M19 9H22 M19 15H22"/></g>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <rect x="272" y="40" width="968" height="584" rx="8" class="zone"/>
+          <rect x="304" y="28" width="180" height="24" class="paper"/>
+          <text x="320" y="45" class="zone-label">ECS · Docker Compose</text>
+          <rect x="964" y="28" width="252" height="24" class="paper"/>
+          <text x="1200" y="44" class="code" text-anchor="end">birdie-internal · MySQL / MinIO</text>
+
+          <!-- Arrows point from the caller to the service or resource it uses. -->
+          <g class="wires">
+            <path d="M220 144H320" class="network" marker-end="url(#ecs-arrow-link)"/>
+            <path d="M520 144H624" class="network" marker-end="url(#ecs-arrow-link)"/>
+            <path d="M864 124H1008" marker-end="url(#ecs-arrow)"/>
+            <path d="M744 212V272" marker-end="url(#ecs-arrow)"/>
+            <path d="M520 336H624" marker-end="url(#ecs-arrow)"/>
+            <path d="M744 464V400" marker-end="url(#ecs-arrow)"/>
+            <path d="M320 528H220" class="network" marker-end="url(#ecs-arrow-link)"/>
+            <path d="M864 508H928Q936 508 936 500V248Q936 240 944 240H1100Q1108 240 1108 232V212" marker-end="url(#ecs-arrow)"/>
+            <path d="M864 552H1100Q1108 552 1108 544V440" marker-end="url(#ecs-arrow)"/>
+            <path d="M864 168H896Q904 168 904 176V304Q904 312 912 312H928a8 8 0 0 1 16 0H1008" class="secondary" marker-end="url(#ecs-arrow)"/>
+          </g>
+          <g class="labels">
+            <rect x="248" y="120" width="44" height="16"/><text x="270" y="132" class="http">HTTP</text>
+            <rect x="532" y="120" width="80" height="16"/><text x="572" y="132" class="http">HTTP / WS</text>
+            <rect x="896" y="96" width="80" height="20"/><text x="936" y="112">按 Key 读图</text>
+            <rect x="752" y="232" width="64" height="20"/><text x="784" y="246">任务读写</text>
+            <rect x="540" y="308" width="64" height="20"/><text x="572" y="324">定时入队</text>
+            <rect x="752" y="420" width="120" height="20"/><text x="812" y="436">领取分片与回写结果</text>
+            <rect x="244" y="504" width="52" height="16"/><text x="270" y="516" class="http">HTTPS</text>
+            <rect x="944" y="368" width="60" height="20"/><text x="974" y="384">上传校验</text>
+            <rect x="916" y="524" width="136" height="20"/><text x="984" y="540">保存会话与原始响应</text>
+            <rect x="948" y="284" width="56" height="20"/><text x="976" y="300">读归档</text>
+          </g>
+
+          <g>
+            <rect x="40" y="80" width="180" height="132" rx="6" class="paper"/>
+            <rect x="40" y="80" width="180" height="132" rx="6" class="client"/>
+            <use href="#screen" x="56" y="100"/>
+            <text x="92" y="118" class="name">浏览器工作台</text>
+            <path d="M56 140H204" class="rule"/>
+            <text x="56" y="165">管理任务、账号与线索</text>
+            <text x="56" y="189" class="code">React 18 · TypeScript</text>
+          </g>
+          <g>
+            <rect x="320" y="80" width="200" height="132" rx="6" class="service"/>
+            <use href="#gateway" x="336" y="100"/>
+            <text x="372" y="118" class="name">Nginx 反向代理</text>
+            <path d="M336 140H504" class="rule"/>
+            <text x="336" y="165">转发页面、接口与实时消息</text>
+            <text x="336" y="189" class="code">10.101.2.39:8791</text>
+          </g>
+          <g>
+            <rect x="624" y="80" width="240" height="132" rx="6" class="service"/>
+            <use href="#server" x="640" y="100"/>
+            <text x="676" y="118" class="name">FastAPI 应用服务</text>
+            <path d="M640 140H848" class="rule"/>
+            <text x="640" y="165">托管前端资源，处理任务与数据查询</text>
+            <text x="640" y="189" class="code">127.0.0.1:8790 → :8080</text>
+          </g>
+          <g>
+            <rect x="1008" y="80" width="200" height="132" rx="6" class="paper"/>
+            <rect x="1008" y="80" width="200" height="132" rx="6" class="store"/>
+            <use href="#bucket" x="1024" y="100"/>
+            <text x="1060" y="118" class="name">MinIO 私有桶</text>
+            <path d="M1024 140H1192" class="rule"/>
+            <text x="1024" y="165">静态图片与视频预览图</text>
+            <text x="1024" y="189" class="code">birdie-media</text>
+          </g>
+          <g>
+            <rect x="320" y="272" width="200" height="128" rx="6" class="service"/>
+            <use href="#clock" x="336" y="292"/>
+            <text x="372" y="310" class="name">Scheduler 调度器</text>
+            <path d="M336 332H504" class="rule"/>
+            <text x="336" y="356">每 5 秒检查定时任务和心跳</text>
+            <text x="336" y="380">心跳超时 30 秒后回收租约</text>
+          </g>
+          <g>
+            <rect x="624" y="272" width="240" height="128" rx="6" class="paper"/>
+            <rect x="624" y="272" width="240" height="128" rx="6" class="focus"/>
+            <use href="#database" x="640" y="292" class="key"/>
+            <text x="676" y="310" class="name">MySQL 8.4</text>
+            <path d="M640 332H848" class="rule"/>
+            <text x="640" y="356">分片队列、租约、检查点与采集结果</text>
+            <text x="640" y="380" class="code">media_crawler</text>
+          </g>
+          <g>
+            <rect x="1008" y="272" width="200" height="168" rx="6" class="paper"/>
+            <rect x="1008" y="272" width="200" height="168" rx="6" class="store"/>
+            <use href="#folder" x="1024" y="292"/>
+            <text x="1060" y="310" class="name">共享目录与临时卷</text>
+            <path d="M1024 332H1192" class="rule"/>
+            <text x="1024" y="356">账号独立的浏览器目录</text>
+            <text x="1024" y="380">加密的原始响应文件</text>
+            <path d="M1024 396H1192" class="rule"/>
+            <text x="1024" y="420">临时卷保存二维码与验证套接字</text>
+          </g>
+          <g>
+            <rect x="40" y="464" width="180" height="132" rx="6" class="paper"/>
+            <rect x="40" y="464" width="180" height="132" rx="6" class="outside"/>
+            <use href="#globe" x="56" y="484"/>
+            <text x="92" y="502" class="name">外部平台</text>
+            <path d="M56 524H204" class="rule"/>
+            <text x="56" y="549">小红书、抖音、微博</text>
+            <text x="56" y="573">百度贴吧</text>
+          </g>
+          <g>
+            <rect x="320" y="464" width="544" height="132" rx="6" class="service"/>
+            <use href="#worker" x="336" y="484"/>
+            <text x="372" y="502" class="name">Worker × 2</text>
+            <text x="848" y="501" class="code" text-anchor="end">api.worker → api.services.task_child</text>
+            <path d="M336 524H848 M584 540V580" class="rule"/>
+            <text x="336" y="549">每个实例一次执行一个分片，独占账号目录</text>
+            <text x="336" y="573">按关键词、指定内容或创作者拆分任务</text>
+            <text x="604" y="549">小红书、抖音、微博共用有界面浏览器配置</text>
+            <text x="604" y="573" class="code">Playwright · Chromium · Xvfb</text>
+          </g>
+
+          <path d="M40 652H1240" class="rule"/>
+          <g class="wires">
+            <path d="M40 680H76" class="network" marker-end="url(#ecs-arrow-link)"/>
+            <path d="M260 680H296" marker-end="url(#ecs-arrow)"/>
+            <path d="M488 680H524" class="secondary" marker-end="url(#ecs-arrow)"/>
+          </g>
+          <text x="88" y="684">浏览器或平台请求</text>
+          <text x="308" y="684">内部调用与存储访问</text>
+          <text x="536" y="684">按需读取</text>
+          <rect x="692" y="672" width="16" height="16" rx="2" class="focus"/>
+          <text x="720" y="684">任务协调中心</text>
+          <text x="1240" y="684" text-anchor="end" class="code">20261214-crawler-media-01</text>
+        </svg>
+      </div>
+      <figcaption><strong>轮次与恢复</strong><span>Worker 领取本轮首个分片时开始计数。暂停后继续、切换账号或重启进程都沿用本轮计数。人工验证期间，系统保留原浏览器最多 10 分钟，超时后保存断点并释放 Worker。</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="data" aria-labelledby="data-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; XHS &nbsp; · &nbsp; DY &nbsp; · &nbsp; WB</p>
+        <h2 id="data-heading">三平台数据与媒体路径</h2>
+        <p class="lead">小红书、抖音、微博的接口响应先归档，再解析入库。开启媒体采集后，只有新入库的内容会创建图片任务。</p>
+      </div>
+      <nav aria-label="数据路径相关图">
+        <a href="#topology">返回部署拓扑 ↑</a>
+        <a href="#access">展开访问控制 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="三平台数据存储与读取路径，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-data-title mediacrawler-architecture-20261214-data-desc">
+          <title id="mediacrawler-architecture-20261214-data-title">小红书、抖音、微博的原始响应、采集结果与媒体存储</title>
+          <desc id="mediacrawler-architecture-20261214-data-desc">Worker 将接口响应加密归档，在 MySQL 记录索引、内容、请求和媒体任务，上传静态图到私有 MinIO 后将对象键写回内容表，FastAPI 根据记录提供工作台预览和导出。</desc>
+          <defs>
+            <marker id="data-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="data-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="data-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+            <g id="filter" class="icon"><path d="M2 4H22L15 12V19L9 22V12Z"/></g>
+            <g id="photo" class="icon"><rect x="2" y="3" width="20" height="18" rx="2"/><circle cx="8" cy="9" r="2"/><path d="M2 18L8 13L12 16L17 10L22 15"/></g>
+            <g id="archive" class="icon"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8V20H20V8 M9 12H15"/></g>
+            <g id="chart" class="icon"><path d="M3 3V21H22 M8 16V12 M13 16V6 M18 16V9"/></g>
+            <g id="file" class="icon"><path d="M5 2H14L20 8V22H5Z M14 2V8H20 M9 12H16 M9 16H16"/></g>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <rect x="40" y="40" width="340" height="584" rx="8" class="zone"/>
+          <rect x="456" y="40" width="368" height="584" rx="8" class="zone"/>
+          <rect x="900" y="40" width="340" height="584" rx="8" class="zone"/>
+          <rect x="56" y="28" width="144" height="24" class="paper"/>
+          <rect x="472" y="28" width="116" height="24" class="paper"/>
+          <rect x="916" y="28" width="172" height="24" class="paper"/>
+          <text x="68" y="45" class="zone-label">Worker 采集子进程</text>
+          <text x="484" y="45" class="zone-label">存储与索引</text>
+          <text x="928" y="45" class="zone-label">FastAPI 与工作台</text>
+
+          <!-- This view follows the data, including the two writes back to MySQL. -->
+          <g class="wires">
+            <path d="M212 212V268" marker-end="url(#data-arrow)"/>
+            <path d="M212 404V464" marker-end="url(#data-arrow)"/>
+            <path d="M356 124H480" marker-end="url(#data-arrow)"/>
+            <path d="M356 168H412Q420 168 420 176V288Q420 296 428 296H480" class="secondary" marker-end="url(#data-arrow)"/>
+            <path d="M356 336H480" marker-end="url(#data-arrow)"/>
+            <path d="M356 508H412Q420 508 420 500V384Q420 376 428 376H480" class="secondary" marker-end="url(#data-arrow)"/>
+            <path d="M356 552H480" marker-end="url(#data-arrow)"/>
+            <path d="M800 148H924" class="network" marker-end="url(#data-arrow-link)"/>
+            <path d="M800 336H924" class="network" marker-end="url(#data-arrow-link)"/>
+            <path d="M800 532H924" class="network" marker-end="url(#data-arrow-link)"/>
+          </g>
+          <g class="labels">
+            <rect x="220" y="228" width="76" height="20"/><text x="258" y="244">归档后解析</text>
+            <rect x="220" y="424" width="120" height="20"/><text x="280" y="438">新内容且已开启媒体</text>
+            <rect x="384" y="96" width="68" height="20"/><text x="418" y="112">完整响应</text>
+            <rect x="428" y="220" width="92" height="20"/><text x="474" y="236">索引与请求计数</text>
+            <rect x="384" y="308" width="68" height="20"/><text x="418" y="324">事务写入</text>
+            <rect x="428" y="428" width="104" height="20"/><text x="480" y="444">回写 Key 与状态</text>
+            <rect x="380" y="524" width="76" height="20"/><text x="418" y="540">上传并校验</text>
+            <rect x="824" y="120" width="76" height="20"/><text x="862" y="136">按索引解密</text>
+            <rect x="828" y="308" width="68" height="20"/><text x="862" y="324">关联查询</text>
+            <rect x="824" y="504" width="76" height="20"/><text x="862" y="520">按 Key 取图</text>
+          </g>
+
+          <a class="drilldown" href="#access" aria-label="展开平台请求与访问控制详图">
+            <rect x="64" y="80" width="292" height="132" rx="6" class="service"/>
+            <use href="#gateway" x="80" y="96"/>
+            <text x="116" y="114" class="name">平台请求与访问控制</text>
+            <text x="80" y="144">核对来源授权、共享日额度和账号状态</text>
+            <text x="80" y="166">请求至少间隔 5 秒，重试按实际次数计入</text>
+            <text x="80" y="190" class="code">tools/request_guard.py</text>
+            <text x="340" y="190" text-anchor="end" class="jump">展开详图 ↓</text>
+          </a>
+          <g>
+            <rect x="64" y="268" width="292" height="136" rx="6" class="service"/>
+            <use href="#filter" x="80" y="284"/>
+            <text x="116" y="302" class="name">筛选、去重与归属</text>
+            <text x="80" y="332">按时间和地点筛选，用平台业务 ID 去重</text>
+            <text x="80" y="354">保留首次采集账号，记录关键词和详情断点</text>
+            <text x="80" y="382" class="code">database/task_mapping.py</text>
+          </g>
+          <g>
+            <rect x="64" y="464" width="292" height="132" rx="6" class="service"/>
+            <use href="#photo" x="80" y="480"/>
+            <text x="116" y="498" class="name">静态图片处理</text>
+            <text x="80" y="528">图文保存全部可用原图，实况图仅取静态图</text>
+            <text x="80" y="550">视频取一张平台首帧图，缺失时取静态封面</text>
+            <text x="80" y="574" class="code">api/services/media_store.py</text>
+          </g>
+
+          <g>
+            <rect x="480" y="80" width="320" height="132" rx="6" class="paper"/>
+            <rect x="480" y="80" width="320" height="132" rx="6" class="store"/>
+            <use href="#archive" x="496" y="96"/>
+            <text x="532" y="114" class="name">ECS 原始响应归档</text>
+            <text x="496" y="144">响应体、响应头和来源信息按次留存</text>
+            <text x="496" y="166">按平台与日期分目录，先压缩再加密</text>
+            <text x="496" y="190" class="code">shared/data/raw_responses/</text>
+          </g>
+          <g>
+            <rect x="480" y="256" width="320" height="160" rx="6" class="paper"/>
+            <rect x="480" y="256" width="320" height="160" rx="6" class="focus"/>
+            <use href="#database" x="496" y="272" class="key"/>
+            <text x="532" y="290" class="name">MySQL · 内容与任务记录</text>
+            <text x="496" y="312">平台内容表保存版本、审核状态与图片 Key</text>
+            <path d="M496 324H784" class="rule"/>
+            <text x="496" y="343">归档索引</text><text x="592" y="343" class="code">crawler_raw_responses</text>
+            <text x="496" y="363">运行轮次</text><text x="592" y="363" class="code">crawler_task_runs</text>
+            <text x="496" y="383">请求明细</text><text x="592" y="383" class="code">crawler_request_usage</text>
+            <text x="496" y="403">媒体队列</text><text x="592" y="403" class="code">crawler_media_jobs</text>
+          </g>
+          <g>
+            <rect x="480" y="464" width="320" height="132" rx="6" class="paper"/>
+            <rect x="480" y="464" width="320" height="132" rx="6" class="store"/>
+            <use href="#bucket" x="496" y="480"/>
+            <text x="532" y="498" class="name">MinIO · birdie-media</text>
+            <text x="496" y="528">Worker 写入，API 只读</text>
+            <text x="496" y="550">按平台和年月组织，上传后核对大小与摘要</text>
+            <text x="496" y="574" class="code">media/crawler-{xhs|dy|wb}/YYYY/MM/</text>
+          </g>
+
+          <g>
+            <rect x="924" y="80" width="292" height="516" rx="6" class="paper"/>
+            <rect x="924" y="80" width="292" height="516" rx="6" class="client"/>
+            <use href="#file" x="940" y="96"/>
+            <text x="976" y="114" class="name">查看原始响应</text>
+            <text x="940" y="144">按平台和任务查找对应归档</text>
+            <text x="940" y="166">预览前 100 KB，下载完整正文或元数据</text>
+            <text x="940" y="190" class="code">/api/data/raw-responses</text>
+            <path d="M940 232H1200" class="rule"/>
+            <use href="#chart" x="940" y="260"/>
+            <text x="976" y="278" class="name">任务统计与线索审核</text>
+            <text x="940" y="308">本轮请求数、每条新增内容的平均请求数</text>
+            <text x="940" y="330">历史轮次、关键词重叠率与独有线索</text>
+            <text x="940" y="352">运行中每 10 秒刷新请求统计</text>
+            <text x="940" y="374">CSV 和 JSON 导出包含图片 Key</text>
+            <text x="940" y="398" class="code">/api/tasks/{task_id}/usage</text>
+            <path d="M940 440H1200" class="rule"/>
+            <use href="#photo" x="940" y="460"/>
+            <text x="976" y="478" class="name">按内容预览图片</text>
+            <text x="940" y="506">API 根据记录 ID 和序号查 Key，校验后返回</text>
+            <text x="940" y="532" class="code">image_object_keys</text>
+            <text x="940" y="552" class="code">video_preview_key</text>
+            <text x="940" y="572" class="code">video_preview_source</text>
+          </g>
+
+          <path d="M40 652H1240" class="rule"/>
+          <g class="wires">
+            <path d="M200 680H236" marker-end="url(#data-arrow)"/>
+            <path d="M416 680H452" class="secondary" marker-end="url(#data-arrow)"/>
+            <path d="M664 680H700" class="network" marker-end="url(#data-arrow-link)"/>
+          </g>
+          <rect x="40" y="672" width="16" height="16" rx="2" class="focus"/>
+          <text x="68" y="684">关联记录</text>
+          <text x="248" y="684">处理与写入</text>
+          <text x="464" y="684">写入索引、统计或 Key</text>
+          <text x="712" y="684">向工作台提供数据</text>
+          <text x="1240" y="684" text-anchor="end" class="code">xhs_note · douyin_aweme · weibo_note</text>
+        </svg>
+      </div>
+      <figcaption><strong>媒体恢复</strong><span>Worker 逐张保存进度，重启后先校验已上传的对象。ECS 可用空间低于默认的 6 GiB 时暂停媒体处理。媒体请求统计只计入向平台发起的图片请求。</span></figcaption>
+    </figure>
+  </section>
+  <section id="access" aria-labelledby="access-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; WORKER &nbsp; / &nbsp; tools/request_guard.py</p>
+        <h2 id="access-heading">平台请求与访问控制</h2>
+        <p class="lead">小红书、抖音、微博共用一套访问规则。Worker 领取分片后，每次访问平台前都要核验权限、检查间隔并登记用量。</p>
+      </div>
+      <nav aria-label="访问控制相关图">
+        <a href="#data">返回数据路径 ↑</a>
+        <a href="#flow">请求流程图 ↓</a>
+        <a href="#sequence">UML 时序图 ↓</a>
+        <a href="#classes">UML 类图 ↓</a>
+        <a href="#recovery">查看异常与恢复 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="请求准入、计数与平台调用，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-access-title mediacrawler-architecture-20261214-access-desc">
+          <title id="mediacrawler-architecture-20261214-access-title">三平台请求如何获得访问权限、计数并发出</title>
+          <desc id="mediacrawler-architecture-20261214-access-desc">同一授权来源的账号互斥使用。每次请求先检查分片租约、操作授权、风险、预算和请求间隔。需要等待时释放队列锁，到时复查。通过后在同一事务累计本轮和当日用量，提交后才访问业务接口、地点补查页或导航与图片资源。复用和被拦截的操作不增加发起次数。</desc>
+          <defs>
+            <marker id="access-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="access-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="access-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+            <g id="access-location" class="icon"><path d="M20 10C20 15 12 22 12 22S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/></g>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <rect x="40" y="40" width="340" height="584" rx="8" class="zone"/>
+          <rect x="456" y="40" width="368" height="584" rx="8" class="zone"/>
+          <rect x="900" y="40" width="340" height="584" rx="8" class="zone"/>
+          <rect x="56" y="28" width="176" height="24" class="paper"/>
+          <rect x="472" y="28" width="216" height="24" class="paper"/>
+          <rect x="916" y="28" width="164" height="24" class="paper"/>
+          <text x="68" y="45" class="zone-label">Worker · 分片与请求</text>
+          <text x="484" y="45" class="zone-label">RequestGuard · 逐次准入</text>
+          <text x="928" y="45" class="zone-label">平台调用与响应处理</text>
+
+          <g class="wires">
+            <path d="M208 212V268" marker-end="url(#access-arrow)"/>
+            <path d="M356 308H480" marker-end="url(#access-arrow)"/>
+            <path d="M208 424V480" class="secondary" marker-end="url(#access-arrow)"/>
+            <path d="M480 332H416Q408 332 408 340V532Q408 540 400 540H356" class="secondary" marker-end="url(#access-arrow)"/>
+            <path d="M640 352V408" marker-end="url(#access-arrow)"/>
+            <path d="M800 448H828Q836 448 836 440V168Q836 160 844 160H924" class="network" marker-end="url(#access-arrow-link)"/>
+            <path d="M800 496H864Q872 496 872 488V352Q872 344 880 344H924" class="network" marker-end="url(#access-arrow-link)"/>
+            <path d="M800 548H924" class="network" marker-end="url(#access-arrow-link)"/>
+          </g>
+          <g class="labels">
+            <rect x="216" y="228" width="100" height="20"/><text x="266" y="243">携带分片租约</text>
+            <rect x="376" y="280" width="84" height="20"/><text x="418" y="295">申请访问</text>
+            <rect x="216" y="440" width="100" height="20"/><text x="266" y="455">复用或跳过</text>
+            <rect x="416" y="368" width="76" height="20"/><text x="454" y="383">检查未通过</text>
+            <rect x="648" y="368" width="124" height="20"/><text x="710" y="383">通过且间隔已满足</text>
+            <rect x="848" y="132" width="64" height="20"/><text x="880" y="147" class="http">HTTPX</text>
+            <rect x="880" y="316" width="36" height="20"/><text x="898" y="331" class="http">GET</text>
+            <rect x="820" y="520" width="84" height="20"/><text x="862" y="535">导航或取图</text>
+          </g>
+
+          <g>
+            <rect x="64" y="80" width="292" height="132" rx="6" class="service"/>
+            <use href="#worker" x="80" y="96"/>
+            <text x="116" y="114" class="name">领取分片并锁定账号</text>
+            <text x="80" y="144">全局最多并行 2 个分片，每个 Worker 1 个</text>
+            <text x="80" y="166">同一账号或同一授权来源同时只运行 1 个分片</text>
+            <text x="80" y="190" class="code">TaskRepository.claim_shard()</text>
+          </g>
+          <g>
+            <rect x="64" y="268" width="292" height="156" rx="6" class="service"/>
+            <use href="#gateway" x="80" y="284"/>
+            <text x="116" y="302" class="name">按用途提交请求</text>
+            <path d="M80 320H340" class="rule"/>
+            <text x="80" y="342" class="field">内容</text><text x="128" y="342">搜索、作者列表、详情、刷新</text>
+            <text x="80" y="364" class="field">互动</text><text x="128" y="364">评论与回复</text>
+            <text x="80" y="386" class="field">补充</text><text x="128" y="386">地点补查、图片与视频预览图</text>
+            <text x="80" y="408" class="field">会话</text><text x="128" y="408">登录检查、受控导航、人工复核</text>
+          </g>
+          <g>
+            <rect x="64" y="480" width="292" height="116" rx="6" class="paper"/>
+            <rect x="64" y="480" width="292" height="116" rx="6" class="outside"/>
+            <use href="#filter" x="80" y="496"/>
+            <text x="116" y="514" class="name">跳过、暂停或延后</text>
+            <text x="80" y="540">按规则复用已有详情，或跳过无须补查的地点</text>
+            <text x="80" y="562">授权失效或额度用尽时暂停任务</text>
+            <text x="80" y="584">平台处于服务等待期时延后分片</text>
+          </g>
+
+          <g>
+            <rect x="480" y="80" width="320" height="272" rx="6" class="paper"/>
+            <rect x="480" y="80" width="320" height="272" rx="6" class="focus"/>
+            <use href="#filter" x="496" y="96" class="key"/>
+            <text x="532" y="114" class="name">每次请求前核验</text>
+            <text x="784" y="113" text-anchor="end" class="code">before_request()</text>
+            <path d="M496 132H784 M496 268H784" class="rule"/>
+            <text x="496" y="155" class="field">任务</text><text x="544" y="155">租约、暂停指令、平台和账号归属</text>
+            <text x="496" y="179" class="field">权限</text><text x="544" y="179">任务与来源有效期、操作授权及功能开关</text>
+            <text x="496" y="203" class="field">风险</text><text x="544" y="203">任务待复核事件、账号及同一来源的限制</text>
+            <text x="496" y="227" class="field">等待</text><text x="544" y="227">账号冷却期限、平台服务恢复时间</text>
+            <text x="496" y="251" class="field">额度</text><text x="544" y="251">本轮上限可选，来源每日额度共享</text>
+            <text x="496" y="291">从账号和来源中较晚的一次请求开始计算间隔</text>
+            <text x="496" y="314">至少 5 秒，任务或全局配置更长时取较大值</text>
+            <text x="496" y="337">需要等待时释放队列锁，等待结束后重新核验</text>
+          </g>
+          <g>
+            <rect x="480" y="408" width="320" height="188" rx="6" class="paper"/>
+            <rect x="480" y="408" width="320" height="188" rx="6" class="store"/>
+            <use href="#database" x="496" y="424"/>
+            <text x="532" y="442" class="name">同一事务内计数并放行</text>
+            <path d="M496 460H784" class="rule"/>
+            <text x="496" y="483">更新账号与来源的上次请求时间</text>
+            <text x="496" y="506">任务本轮用量、来源当日用量各加 1</text>
+            <text x="496" y="529">按日期、来源、任务、轮次、分片、账号和用途汇总</text>
+            <text x="496" y="552">每次尝试累计 attempts，人工复核另记 reviews</text>
+            <text x="496" y="578" class="code">crawler_request_usage</text>
+          </g>
+
+          <g>
+            <rect x="924" y="80" width="292" height="144" rx="6" class="service"/>
+            <use href="#globe" x="940" y="96"/>
+            <text x="976" y="114" class="name">三平台业务接口</text>
+            <text x="940" y="144">客户端串行调用，先压缩并加密归档响应</text>
+            <text x="940" y="166">归档失败则中断，保留上次成功的断点</text>
+            <text x="940" y="188">归档成功后检查 HTTP 状态和业务结果</text>
+            <text x="940" y="210">有效结果进入筛选、去重与入库流程</text>
+          </g>
+          <g>
+            <rect x="924" y="268" width="292" height="156" rx="6" class="service"/>
+            <use href="#access-location" x="940" y="284"/>
+            <text x="976" y="302" class="name">小红书地点补查</text>
+            <text x="940" y="332">用当前浏览器会话读取分享页并归档</text>
+            <text x="940" y="354">连续 20 次匹配笔记却未补到新地点时</text>
+            <text x="940" y="376">暂停该来源的地点补查，其他采集照常</text>
+            <text x="940" y="404" class="code">Playwright · page.request.get()</text>
+          </g>
+          <g>
+            <rect x="924" y="468" width="292" height="128" rx="6" class="service"/>
+            <use href="#photo" x="940" y="484"/>
+            <text x="976" y="502" class="name">受控导航与静态图片</text>
+            <text x="940" y="530">页面导航按次计量，图片重定向逐跳计数</text>
+            <text x="940" y="552">两类响应都检查 HTTP 状态，跳过原文归档</text>
+            <text x="940" y="574">图片校验后上传 MinIO 或复用已有对象</text>
+          </g>
+
+          <path d="M40 652H1240" class="rule"/>
+          <g class="wires">
+            <path d="M160 680H196" marker-end="url(#access-arrow)"/>
+            <path d="M344 680H380" class="secondary" marker-end="url(#access-arrow)"/>
+            <path d="M584 680H620" class="network" marker-end="url(#access-arrow-link)"/>
+          </g>
+          <rect x="40" y="672" width="16" height="16" rx="2" class="focus"/>
+          <text x="68" y="684">统一准入检查</text>
+          <text x="208" y="684">内部处理顺序</text>
+          <text x="392" y="684">未发出平台请求</text>
+          <text x="632" y="684">事务提交后访问平台</text>
+          <text x="1240" y="684" text-anchor="end" class="code">api/services/source_control.py</text>
+        </svg>
+      </div>
+      <figcaption><strong>统计口径</strong><span>每次放行计一次请求，收到响应单独累计。例如首次连接超时、重试成功，共计 2 次请求、1 次响应。浏览器自动加载的普通静态资源和 MinIO 内部读写均排除在统计外。</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="flow" aria-labelledby="flow-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; FLOWCHART &nbsp; / &nbsp; RequestGuard</p>
+        <h2 id="flow-heading">一次平台请求的放行流程</h2>
+        <p class="lead">流程从 Worker 的分片上下文开始。只有准入、间隔和事务计数都完成后，平台请求才会发出。</p>
+      </div>
+      <nav aria-label="请求流程图相关图">
+        <a href="#access">返回访问控制 ↑</a>
+        <a href="#sequence">查看 UML 时序图 ↓</a>
+        <a href="#classes">查看 UML 类图 ↓</a>
+        <a href="#recovery">查看异常恢复 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="平台请求放行流程，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-flow-title mediacrawler-architecture-20261214-flow-desc">
+          <title id="mediacrawler-architecture-20261214-flow-title">一次平台请求的放行流程</title>
+          <desc id="mediacrawler-architecture-20261214-flow-desc">Worker 读取分片、账号和来源上下文，检查授权、风险、服务等待和预算。准入后检查账号与来源请求间隔，等待结束重新检查。通过后在事务内累计本轮和来源用量，发起平台请求并归档响应，按响应结果进入解析或异常处理。</desc>
+          <defs>
+            <marker id="flow-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="flow-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="flow-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <g class="wires">
+            <path d="M644 94V108" marker-end="url(#flow-arrow)"/>
+            <path d="M644 164V196" marker-end="url(#flow-arrow)"/>
+            <path d="M644 272V300" marker-end="url(#flow-arrow)"/>
+            <path d="M760 234H900V660" class="secondary" marker-end="url(#flow-arrow)"/>
+            <path d="M504 336H492Q484 336 484 328V120Q484 112 492 112H472" class="secondary" marker-end="url(#flow-arrow)"/>
+            <path d="M644 372V400" marker-end="url(#flow-arrow)"/>
+            <path d="M644 460V492" marker-end="url(#flow-arrow-accent)"/>
+            <path d="M644 552V560" class="network" marker-end="url(#flow-arrow-link)"/>
+            <path d="M540 600H336V660" marker-end="url(#flow-arrow)"/>
+            <path d="M740 600H980V660" class="secondary" marker-end="url(#flow-arrow)"/>
+          </g>
+          <g class="labels">
+            <rect x="664" y="272" width="56" height="20"/><text x="692" y="287">通过</text>
+            <rect x="664" y="372" width="88" height="20"/><text x="708" y="387">已满足</text>
+            <rect x="772" y="214" width="92" height="20"/><text x="818" y="229">未通过</text>
+            <rect x="416" y="292" width="112" height="20"/><text x="472" y="307">等待后重检</text>
+            <rect x="650" y="468" width="92" height="20"/><text x="696" y="483" class="http">REQUEST</text>
+            <rect x="348" y="608" width="56" height="20"/><text x="376" y="623">成功</text>
+            <rect x="900" y="608" width="56" height="20"/><text x="928" y="623">异常</text>
+          </g>
+
+          <ellipse cx="640" cy="70" rx="92" ry="24" class="service"/>
+          <text x="640" y="75" class="name" text-anchor="middle">开始一次平台请求</text>
+
+          <g>
+            <rect x="472" y="108" width="336" height="56" rx="6" class="service"/>
+            <text x="496" y="132" class="name">读取分片、账号与来源上下文</text>
+            <text x="496" y="154" class="code">lease · task · account · source</text>
+          </g>
+          <g>
+            <polygon points="640,196 760,234 640,272 520,234" class="service"/>
+            <text x="640" y="231" class="name" text-anchor="middle">准入条件满足？</text>
+            <text x="640" y="249" text-anchor="middle">授权 · 风险 · 等待 · 额度</text>
+          </g>
+          <g>
+            <polygon points="640,300 776,336 640,372 504,336" class="service"/>
+            <text x="640" y="333" class="name" text-anchor="middle">请求间隔满足？</text>
+            <text x="640" y="351" text-anchor="middle">账号与来源取较大值</text>
+          </g>
+          <g>
+            <rect x="472" y="400" width="336" height="60" rx="6" class="focus"/>
+            <text x="496" y="425" class="name">事务内登记本次请求</text>
+            <text x="496" y="447">更新上次请求时间，累计 attempts 与来源日用量</text>
+          </g>
+          <g>
+            <rect x="472" y="492" width="336" height="60" rx="6" class="service"/>
+            <text x="496" y="517" class="name">发起平台请求并归档响应</text>
+            <text x="496" y="539" class="code">HTTPX · Playwright · raw_archive</text>
+          </g>
+          <g>
+            <polygon points="640,560 740,600 640,640 540,600" class="service"/>
+            <text x="640" y="597" class="name" text-anchor="middle">响应可接受？</text>
+            <text x="640" y="615" text-anchor="middle">HTTP 与业务结果</text>
+          </g>
+          <g>
+            <rect x="72" y="660" width="528" height="48" rx="6" class="service"/>
+            <text x="96" y="683" class="name">解析结果、去重并更新检查点</text>
+            <text x="96" y="697" class="code">继续下一个分页或分片</text>
+          </g>
+          <g>
+            <rect x="752" y="660" width="456" height="48" rx="6" class="outside"/>
+            <text x="776" y="683" class="name">按错误分类排队、暂停或人工复核</text>
+            <text x="776" y="697" class="code">service_wait · risk event · verification</text>
+          </g>
+        </svg>
+      </div>
+      <figcaption><strong>分支说明</strong><span>准入失败不会发出平台请求。间隔未满足时进入可中断等待，结束后重新核验。HTTP 429、账号限制、安全验证和平台服务等待进入异常处理路径。</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="sequence" aria-labelledby="sequence-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; UML SEQUENCE &nbsp; / &nbsp; request lifecycle</p>
+        <h2 id="sequence-heading">一次平台请求的 UML 时序图</h2>
+        <p class="lead">时序图按时间顺序展示 Worker、RequestGuard、MySQL 与来源账本、平台接口以及风险验证面板的协作。</p>
+      </div>
+      <nav aria-label="UML 时序图相关图">
+        <a href="#access">返回访问控制 ↑</a>
+        <a href="#flow">返回流程图 ↑</a>
+        <a href="#classes">查看 UML 类图 ↓</a>
+        <a href="#recovery">查看异常恢复 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="平台请求 UML 时序图，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-sequence-title mediacrawler-architecture-20261214-sequence-desc">
+          <title id="mediacrawler-architecture-20261214-sequence-title">一次平台请求的 UML 时序</title>
+          <desc id="mediacrawler-architecture-20261214-sequence-desc">Worker 调用 RequestGuard.before_request。RequestGuard 在 MySQL 队列锁内执行准入检查并登记请求计数，随后 Worker 访问平台。响应先进入原始归档并更新 responses。成功结果回到 Worker。遇到限频、访问限制或验证时，RequestGuard 登记风险事件并由验证面板等待人工操作，再受控复核原请求。</desc>
+          <defs>
+            <marker id="sequence-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="sequence-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="sequence-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <g class="wires">
+            <line x1="130" y1="124" x2="130" y2="688" class="secondary"/>
+            <line x1="360" y1="124" x2="360" y2="688" class="secondary"/>
+            <line x1="610" y1="124" x2="610" y2="688" class="secondary"/>
+            <line x1="880" y1="124" x2="880" y2="688" class="secondary"/>
+            <line x1="1130" y1="124" x2="1130" y2="688" class="secondary"/>
+            <path d="M130 160H360" marker-end="url(#sequence-arrow-link)"/>
+            <path d="M360 200H610" marker-end="url(#sequence-arrow)"/>
+            <path d="M610 240H360" class="secondary" marker-end="url(#sequence-arrow)"/>
+            <path d="M360 280H610" marker-end="url(#sequence-arrow)"/>
+            <path d="M360 320H130" class="secondary" marker-end="url(#sequence-arrow)"/>
+            <path d="M130 360H880" class="network" marker-end="url(#sequence-arrow-link)"/>
+            <path d="M880 400H360" class="secondary" marker-end="url(#sequence-arrow)"/>
+            <path d="M360 440H610" marker-end="url(#sequence-arrow)"/>
+            <path d="M360 510H130" class="secondary" marker-end="url(#sequence-arrow-accent)"/>
+            <path d="M360 575H1130" class="secondary" marker-end="url(#sequence-arrow-accent)"/>
+            <path d="M1130 615H130" class="secondary" marker-end="url(#sequence-arrow)"/>
+            <path d="M130 655H880" class="network" marker-end="url(#sequence-arrow-link)"/>
+          </g>
+          <g>
+            <rect x="126" y="150" width="8" height="214" class="store"/>
+            <rect x="356" y="150" width="8" height="300" class="focus"/>
+            <rect x="606" y="190" width="8" height="264" class="store"/>
+            <rect x="876" y="350" width="8" height="58" class="client"/>
+            <rect x="1126" y="560" width="8" height="72" class="focus"/>
+          </g>
+          <g class="labels">
+            <rect x="190" y="142" width="110" height="20"/><text x="245" y="157" class="http">before_request()</text>
+            <rect x="430" y="182" width="144" height="20"/><text x="502" y="197">ownership · _admit()</text>
+            <rect x="416" y="222" width="136" height="20"/><text x="484" y="237">授权、风险、额度</text>
+            <rect x="420" y="262" width="152" height="20"/><text x="496" y="277">登记时间与 attempts</text>
+            <rect x="192" y="302" width="92" height="20"/><text x="238" y="317">grant</text>
+            <rect x="474" y="342" width="96" height="20"/><text x="522" y="357" class="http">HTTP request</text>
+            <rect x="622" y="382" width="124" height="20"/><text x="684" y="397">状态与响应体</text>
+            <rect x="424" y="422" width="152" height="20"/><text x="500" y="437">归档与 responses</text>
+            <rect x="176" y="492" width="120" height="20"/><text x="236" y="507">成功结果</text>
+            <rect x="774" y="557" width="160" height="20"/><text x="854" y="572">record 风险事件</text>
+            <rect x="476" y="597" width="116" height="20"/><text x="534" y="612">人工处理完成</text>
+            <rect x="474" y="637" width="152" height="20"/><text x="550" y="652" class="http">受控复核原请求</text>
+          </g>
+
+          <rect x="50" y="44" width="160" height="64" rx="6" class="client"/>
+          <text x="130" y="70" class="name" text-anchor="middle">Worker</text>
+          <text x="130" y="92" class="code" text-anchor="middle">task_child</text>
+          <rect x="280" y="44" width="160" height="64" rx="6" class="focus"/>
+          <text x="360" y="70" class="name" text-anchor="middle">RequestGuard</text>
+          <text x="360" y="92" class="code" text-anchor="middle">request_guard.py</text>
+          <rect x="530" y="44" width="160" height="64" rx="6" class="store"/>
+          <text x="610" y="70" class="name" text-anchor="middle">MySQL / 来源账本</text>
+          <text x="610" y="92" class="code" text-anchor="middle">ownership · usage</text>
+          <rect x="800" y="44" width="160" height="64" rx="6" class="outside"/>
+          <text x="880" y="70" class="name" text-anchor="middle">平台接口</text>
+          <text x="880" y="92" class="code" text-anchor="middle">XHS · DY · WB</text>
+          <rect x="1050" y="44" width="160" height="64" rx="6" class="service"/>
+          <text x="1130" y="70" class="name" text-anchor="middle">风险与验证面板</text>
+          <text x="1130" y="92" class="code" text-anchor="middle">risk · browser</text>
+
+          <rect x="72" y="470" width="1136" height="218" rx="4" fill="rgba(45,49,66,.018)" stroke="rgba(45,49,66,.28)"/>
+          <rect x="72" y="470" width="44" height="16" rx="2" class="paper" stroke="rgba(45,49,66,.28)"/>
+          <text x="94" y="482" text-anchor="middle" class="code">ALT</text>
+          <text x="128" y="482" class="code">[2xx 且业务结果有效] / [429、限制或验证]</text>
+          <path d="M80 550H1200" class="secondary"/>
+          <text x="92" y="542" class="code">[2xx + valid]</text>
+          <text x="92" y="566" class="code">[429 / risk / verification]</text>
+        </svg>
+      </div>
+      <figcaption><strong>时序边界</strong><span>队列锁只覆盖分片领取、准入和计数提交，网络请求在锁外执行。每次重试都会重新调用 before_request，人工验证后的原请求也会再次核验并计量。</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="classes" aria-labelledby="classes-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; UML CLASS &nbsp; / &nbsp; tools/request_guard.py</p>
+        <h2 id="classes-heading">平台请求与访问控制的 UML 类图</h2>
+        <p class="lead">每个客户端各自创建一个 RequestGuard。受管任务的媒体下载器复用该实例，人工验证页面在导航时临时创建新实例。</p>
+      </div>
+      <nav aria-label="UML 类图相关图">
+        <a href="#access">返回访问控制 ↑</a>
+        <a href="#sequence">返回 UML 时序图 ↑</a>
+        <a href="#recovery">查看异常恢复 ↓</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="平台客户端与请求控制 UML 类图，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-classes-title mediacrawler-architecture-20261214-classes-desc">
+          <title id="mediacrawler-architecture-20261214-classes-title">三平台客户端、请求控制器、媒体下载器与人工验证会话的类关系</title>
+          <desc id="mediacrawler-architecture-20261214-classes-desc">小红书和抖音客户端继承 AbstractApiClient。三个客户端均继承 ProxyRefreshMixin，各自持有一个 RequestGuard。小红书在 _recover_request 中加锁，抖音和微博通过 RequestGuard.run 加锁。MediaDownloader 可引用客户端的控制器。模块函数 human_review 创建 BrowserVerification 会话，验证页导航时使用临时控制器。</desc>
+          <defs>
+            <marker id="classes-triangle" markerUnits="userSpaceOnUse" markerWidth="18" markerHeight="16" refX="17" refY="8" orient="auto">
+              <polygon points="1 1, 17 8, 1 15" fill="#f5f5f5" stroke="#2d3142" stroke-width="1.5"/>
+            </marker>
+            <marker id="classes-composition" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="14" refX="1" refY="7" orient="auto">
+              <polygon points="1 7, 10 1, 19 7, 10 13" fill="#2d3142"/>
+            </marker>
+            <marker id="classes-aggregation" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="14" refX="1" refY="7" orient="auto">
+              <polygon points="1 7, 10 1, 19 7, 10 13" fill="#f5f5f5" stroke="#2d3142" stroke-width="1.5"/>
+            </marker>
+            <marker id="classes-open" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto">
+              <path d="M1 1L12 7L1 13" fill="none" stroke="#4f5d75" stroke-width="1.5"/>
+            </marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <g class="wires">
+            <path d="M212 196V180Q212 172 220 172H360Q368 172 368 164V136" marker-end="url(#classes-triangle)"/>
+            <path d="M652 196V180Q652 172 644 172H504Q496 172 496 164V136" marker-end="url(#classes-triangle)"/>
+            <path d="M212 368V396Q212 404 220 404H556Q564 404 564 412V440" marker-start="url(#classes-composition)"/>
+            <path d="M652 368V440" marker-start="url(#classes-composition)"/>
+            <path d="M1080 368V396Q1080 404 1072 404H748Q740 404 740 412V440" marker-start="url(#classes-composition)"/>
+            <path d="M384 524H480" marker-end="url(#classes-open)"/>
+            <path d="M920 524H824" class="dependency" marker-end="url(#classes-open)"/>
+          </g>
+          <g class="labels">
+            <rect x="228" y="372" width="36" height="20"/><text x="246" y="386" class="code">0..1</text>
+            <rect x="668" y="372" width="36" height="20"/><text x="686" y="386" class="code">0..1</text>
+            <rect x="1096" y="372" width="36" height="20"/><text x="1114" y="386" class="code">0..1</text>
+            <rect x="572" y="416" width="16" height="20"/><text x="580" y="430" class="code">1</text>
+            <rect x="660" y="416" width="16" height="20"/><text x="668" y="430" class="code">1</text>
+            <rect x="748" y="416" width="16" height="20"/><text x="756" y="430" class="code">1</text>
+            <rect x="400" y="496" width="64" height="20"/><text x="432" y="511">复用实例</text>
+            <rect x="388" y="532" width="36" height="20"/><text x="406" y="546" class="code">0..*</text>
+            <rect x="440" y="532" width="36" height="20"/><text x="458" y="546" class="code">0..1</text>
+            <rect x="836" y="496" width="72" height="20"/><text x="872" y="511">导航时创建</text>
+          </g>
+
+          <g class="uml-class abstract">
+            <rect x="240" y="40" width="384" height="96" rx="6" class="store"/>
+            <path d="M240 76H624" class="rule"/>
+            <text x="432" y="64" class="name">AbstractApiClient</text>
+            <text x="256" y="100" class="code">+ request(method, url, **kwargs)</text>
+            <text x="256" y="120" class="code">+ update_cookies(browser_context)</text>
+          </g>
+          <g class="uml-note">
+            <path d="M748 48V128" stroke="#bfc0c0" stroke-width="2"/>
+            <text x="772" y="64" class="name">业务请求的加锁位置</text>
+            <text x="772" y="96">小红书在 _recover_request() 中获取控制器的锁。</text>
+            <text x="772" y="120">抖音和微博通过 RequestGuard.run() 获取锁。</text>
+          </g>
+
+          <g class="uml-class">
+            <rect x="40" y="196" width="344" height="172" rx="6" class="service"/>
+            <path d="M40 232H384 M40 292H384" class="rule"/>
+            <text x="212" y="220" class="name">XiaoHongShuClient</text>
+            <text x="56" y="256" class="code">+ request_guard: RequestGuard</text>
+            <text x="56" y="276" class="code">+ verification_handler: Callable | None</text>
+            <text x="56" y="316" class="code">+ request(method, url, …)</text>
+            <text x="56" y="336" class="code">- _recover_request(operation, …)</text>
+            <text x="56" y="356" class="code">+ get_note_by_id(note_id, …): Dict</text>
+          </g>
+          <g class="uml-class">
+            <rect x="480" y="196" width="344" height="172" rx="6" class="service"/>
+            <path d="M480 232H824 M480 292H824" class="rule"/>
+            <text x="652" y="220" class="name">DouYinClient</text>
+            <text x="496" y="256" class="code">+ request_guard: RequestGuard</text>
+            <text x="496" y="276" class="code">+ playwright_page: Page | None</text>
+            <text x="496" y="316" class="code">+ request(method, url, …)</text>
+            <text x="496" y="336" class="code">- _request_once(method, url, …)</text>
+            <text x="496" y="356" class="code">+ get_video_by_id(aweme_id): Any</text>
+          </g>
+          <g class="uml-class">
+            <rect x="920" y="196" width="320" height="172" rx="6" class="service"/>
+            <path d="M920 232H1240 M920 292H1240" class="rule"/>
+            <text x="1080" y="220" class="name">WeiboClient</text>
+            <text x="936" y="256" class="code">+ request_guard: RequestGuard</text>
+            <text x="936" y="276" class="code">+ playwright_page: Page</text>
+            <text x="936" y="316" class="code">+ request(method, url, …)</text>
+            <text x="936" y="336" class="code">- _request_once(method, url, …)</text>
+            <text x="936" y="356" class="code">+ get_note_info_by_id(note_id): Dict</text>
+          </g>
+
+          <g class="uml-class">
+            <rect x="40" y="452" width="344" height="172" rx="6" class="service"/>
+            <path d="M40 488H384 M40 548H384" class="rule"/>
+            <text x="212" y="476" class="name">MediaDownloader</text>
+            <text x="56" y="512" class="code">+ platform: str</text>
+            <text x="56" y="532" class="code">+ request_guard: RequestGuard | None</text>
+            <text x="56" y="572" class="code">+ download(item, client): Path | None</text>
+            <text x="56" y="592" class="code">+ download_all(items): list[Path]</text>
+            <text x="56" y="612" class="code">- _stream(client, url, headers, …)</text>
+          </g>
+          <g class="uml-class">
+            <rect x="480" y="440" width="344" height="196" rx="6" class="focus"/>
+            <path d="M480 476H824 M480 536H824" class="rule"/>
+            <text x="652" y="464" class="name">RequestGuard</text>
+            <text x="496" y="500" class="code">+ lock: asyncio.Lock</text>
+            <text x="496" y="520" class="code">+ usage: dict | None</text>
+            <text x="496" y="560" class="code">+ run(operation, client)</text>
+            <text x="496" y="580" class="code">+ before_request(platform, purpose)</text>
+            <text x="496" y="600" class="code">+ send(owner, platform, method, url, …)</text>
+            <text x="496" y="620" class="code">+ classify(response, …)</text>
+          </g>
+          <g class="uml-class">
+            <rect x="920" y="452" width="320" height="172" rx="6" class="service"/>
+            <path d="M920 488H1240 M920 548H1240" class="rule"/>
+            <text x="1080" y="476" class="name">BrowserVerification</text>
+            <text x="936" y="512" class="code">+ session_id: str</text>
+            <text x="936" y="532" class="code">+ check_access: Callable</text>
+            <text x="936" y="572" class="code">+ run(target_url, message)</text>
+            <text x="936" y="592" class="code">+ navigate(target_url)</text>
+            <text x="936" y="612" class="code">+ check(mode): bool</text>
+          </g>
+
+          <g class="legend">
+            <path d="M40 656H1240" class="rule"/>
+            <g class="wires">
+              <path d="M80 684H140" marker-end="url(#classes-triangle)"/>
+              <path d="M280 684H340" class="secondary" marker-end="url(#classes-triangle)"/>
+              <path d="M480 684H540" marker-start="url(#classes-composition)"/>
+              <path d="M680 684H740" marker-start="url(#classes-aggregation)"/>
+              <path d="M880 684H940" marker-end="url(#classes-open)"/>
+              <path d="M1080 684H1140" class="dependency" marker-end="url(#classes-open)"/>
+            </g>
+            <text x="152" y="689">继承</text><text x="352" y="689">实现</text>
+            <text x="552" y="689">组合</text><text x="752" y="689">聚合</text>
+            <text x="952" y="689">关联</text><text x="1152" y="689">依赖</text>
+          </g>
+        </svg>
+      </div>
+      <figcaption><strong>源码范围</strong><span>三个客户端都继承 ProxyRefreshMixin。模块函数 human_review() 创建人工验证会话。图中节选主要成员和参数，+ 表示公开成员，− 表示内部方法。</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="recovery" aria-labelledby="recovery-heading">
+    <header>
+      <div>
+        <p class="stamp">MEDIACRAWLER &nbsp; / &nbsp; api/services/account_risk.py &nbsp; · &nbsp; browser_verification.py</p>
+        <h2 id="recovery-heading">异常处理与任务恢复</h2>
+        <p class="lead">平台服务等待到期后，Worker 可以重新领取分片。账号限频到期后，还需在账号中心复核事件，再手动继续任务。</p>
+      </div>
+      <nav aria-label="异常处理相关图">
+        <a href="#classes">返回 UML 类图 ↑</a>
+        <a href="#access">返回访问控制 ↑</a>
+        <a href="#data">返回数据路径 ↑</a>
+      </nav>
+    </header>
+    <figure>
+      <div class="diagram-container" role="region" aria-label="按触发条件查看异常影响范围和恢复方式，窄屏可横向滚动" tabindex="0">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mediacrawler-architecture-20261214-recovery-title mediacrawler-architecture-20261214-recovery-desc">
+          <title id="mediacrawler-architecture-20261214-recovery-title">请求错误、平台等待、账号限制与人工验证的四条处理路径</title>
+          <desc id="mediacrawler-architecture-20261214-recovery-desc">可重试读取遇网络异常最多重试两次。网关错误带有效 Retry-After 时，整个平台延后运行。账号限制会阻断同一授权来源的关联任务，按事件人工复核。业务接口验证保留原会话最多十分钟，复核原请求成功后继续，超时暂停并保留断点。</desc>
+          <defs>
+            <marker id="recovery-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="recovery-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="recovery-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+            <g id="recovery-account" class="icon"><circle cx="12" cy="7" r="4"/><path d="M4 21V19a8 6 0 0 1 16 0V21"/></g>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <text x="40" y="41" class="zone-label">触发条件</text>
+          <text x="480" y="41" class="zone-label">系统处理</text>
+          <text x="860" y="41" class="zone-label">恢复条件与后续动作</text>
+          <path d="M40 56H1240" class="rule"/>
+          <g class="wires">
+            <path d="M364 136H460" marker-end="url(#recovery-arrow)"/>
+            <path d="M364 276H460" marker-end="url(#recovery-arrow)"/>
+            <path d="M364 416H460" marker-end="url(#recovery-arrow)"/>
+            <path d="M364 556H460" marker-end="url(#recovery-arrow)"/>
+          </g>
+          <g class="labels">
+            <rect x="376" y="108" width="72" height="20"/><text x="412" y="123">单次请求</text>
+            <rect x="376" y="248" width="72" height="20"/><text x="412" y="263">整个平台</text>
+            <rect x="376" y="388" width="72" height="20"/><text x="412" y="403">同一来源</text>
+            <rect x="376" y="528" width="72" height="20"/><text x="412" y="543">原会话</text>
+          </g>
+
+          <g>
+            <rect x="40" y="76" width="324" height="120" rx="6" class="outside"/>
+            <use href="#gateway" x="56" y="92"/>
+            <text x="92" y="110" class="name">网络或网关暂时出错</text>
+            <text x="56" y="140">连接失败、连接超时或读取超时</text>
+            <text x="56" y="164">或 HTTP 502 / 503 / 504 且未返回 Retry-After</text>
+          </g>
+          <g>
+            <rect x="460" y="76" width="780" height="120" rx="6" class="service"/>
+            <path d="M840 92V180" class="rule"/>
+            <text x="480" y="110" class="name">接口读取最多重试 2 次</text>
+            <text x="480" y="136">适用 GET、HEAD 和小红书搜索、详情的 POST 请求</text>
+            <text x="480" y="158">两次重试前分别等待 5 秒、15 秒，再检查权限和间隔</text>
+            <text x="480" y="180">人工复核时只尝试一次</text>
+            <text x="860" y="110" class="name">成功后继续处理结果</text>
+            <text x="860" y="136">每次重试独立计数，失败时保留最后成功的断点</text>
+            <text x="860" y="158">图片对每个候选地址最多重试 2 次</text>
+            <text x="860" y="180">图片下载重试耗尽时保存进度，暂停任务等待处理</text>
+          </g>
+
+          <g>
+            <rect x="40" y="216" width="324" height="120" rx="6" class="outside"/>
+            <use href="#clock" x="56" y="232"/>
+            <text x="92" y="250" class="name">平台要求延后访问</text>
+            <text x="56" y="280">HTTP 502 / 503 / 504</text>
+            <text x="56" y="304">响应头包含 Retry-After</text>
+          </g>
+          <g>
+            <rect x="460" y="216" width="780" height="120" rx="6" class="service"/>
+            <path d="M840 232V320" class="rule"/>
+            <text x="480" y="250" class="name">同平台共享等待期限</text>
+            <text x="480" y="276">解析秒数或日期，至少等待 5 秒，多个期限取最晚值</text>
+            <text x="480" y="298">当前分片回到队列，释放 Worker，延后同平台请求</text>
+            <text x="480" y="320" class="code">crawler_service_waits.retry_at</text>
+            <text x="860" y="250" class="name">到期重新参与调度</text>
+            <text x="860" y="276">Worker 再次检查账号、来源和剩余额度后领取分片</text>
+            <text x="860" y="298">等待期间，其他平台仍可使用空闲的 Worker</text>
+            <text x="860" y="320">期限无法解析时，登记访问待检查事件，交由人工复核</text>
+          </g>
+
+          <g>
+            <rect x="40" y="356" width="324" height="120" rx="6" class="outside"/>
+            <use href="#recovery-account" x="56" y="372"/>
+            <text x="92" y="390" class="name">账号访问受限</text>
+            <text x="56" y="416">401 登录失效、403 访问待检查、429 限频</text>
+            <text x="56" y="438">平台提示请求频繁或账号受限</text>
+            <text x="56" y="460">普通页面导航或图片请求返回 461 / 471</text>
+          </g>
+          <g>
+            <rect x="460" y="356" width="780" height="120" rx="6" class="focus"/>
+            <path d="M840 372V460" class="rule"/>
+            <text x="480" y="390" class="name">登记风险事件，暂停关联任务</text>
+            <text x="480" y="416">阻止同一授权来源的账号领取新分片</text>
+            <text x="480" y="438">429 按 Retry-After 等待，缺失时默认等待 60 秒</text>
+            <text x="480" y="460">保留触发账号、任务、分片及可用的原始响应索引</text>
+            <text x="860" y="390" class="name">在账号中心逐项复核</text>
+            <text x="860" y="416">核对平台通知和响应，登录失效时重新登录</text>
+            <text x="860" y="438">有期限的事件到期后才能确认，期限无效时人工核对</text>
+            <text x="860" y="460">解除所有阻断后，手动继续已暂停的任务</text>
+          </g>
+
+          <g>
+            <rect x="40" y="496" width="324" height="120" rx="6" class="outside"/>
+            <use href="#screen" x="56" y="512"/>
+            <text x="92" y="530" class="name">业务接口要求安全验证</text>
+            <text x="56" y="556">HTTP 461 / 471，或业务响应出现验证提示</text>
+            <text x="56" y="578">事件绑定原账号、任务和分片</text>
+            <text x="56" y="600">暂停常规请求，同一来源的其他任务也受阻</text>
+          </g>
+          <g>
+            <rect x="460" y="496" width="780" height="120" rx="6" class="service"/>
+            <path d="M840 512V600" class="rule"/>
+            <text x="480" y="530" class="name">保留原浏览器，等待人工操作</text>
+            <text x="480" y="556">最长 10 分钟，重连沿用原截止时间</text>
+            <text x="480" y="578">有题面时人工完成验证，无题面时核对账号通知</text>
+            <text x="480" y="600">点击“检查并继续”，受控复核一次原请求</text>
+            <text x="860" y="530" class="name">确认原请求有效后继续当前分片</text>
+            <text x="860" y="556">核验业务结果、原账号、分片租约与验证事件</text>
+            <text x="860" y="578">通过后 10 分钟内，请求间隔至少为 10 秒</text>
+            <text x="860" y="600">仍需验证则继续等待，超时后保留断点并释放 Worker</text>
+          </g>
+
+          <path d="M40 652H1240" class="rule"/>
+          <rect x="40" y="672" width="16" height="16" rx="2" class="focus"/>
+          <text x="68" y="684">同一授权来源的关联任务</text>
+          <text x="364" y="684" class="field">查看事件</text>
+          <text x="436" y="684" class="code">GET /api/accounts/{account_id}/risk-events</text>
+          <text x="836" y="684" class="field">登记复核</text>
+          <text x="908" y="684" class="code">POST /api/accounts/{account_id}/risk-review</text>
+        </svg>
+      </div>
+      <figcaption><strong>恢复边界</strong><span>登录成功或切换账号后，已有风险事件仍需单独处理。来源日额度于北京时间次日零点恢复，已暂停任务需手动继续。本轮上限耗尽时，可调整上限后继续或手动启动新一轮。</span></figcaption>
+    </figure>
+  </section>
+  <footer>部署拓扑与数据路径 &nbsp; / &nbsp; 20261214-crawler-media-01 &nbsp; / &nbsp; deploy/ecs/docker-compose.yml<br>访问控制与异常恢复 &nbsp; / &nbsp; 2026-12-18 本地源码 &nbsp; / &nbsp; tools/request_guard.py · api/services/source_control.py · api/services/account_risk.py</footer>
+</main>
+</body>
+</html>

@@ -50,8 +50,8 @@ async def main():
         config.CRAWLER_MAX_NOTES_COUNT = (
             task.total_quota if task.total_quota is not None else float("inf")
         )
-        config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = task.total_comment_quota or 10
         settings, filters = json.loads(task.storage_json), json.loads(task.filters_json)
+        config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = settings.get("comment_per_post") or task.total_comment_quota or 10
         config.HEADLESS, config.ENABLE_GET_MEDIA = False if task.platform in ("xhs", "dy", "wb") else settings["headless"], settings["enable_media"]
         config.ENABLE_GET_COMMENTS, config.ENABLE_GET_SUB_COMMENTS = (
             settings["enable_comments"],
@@ -70,6 +70,7 @@ async def main():
             config.XHS_SEARCH_TIME = native_time_filter(filters, task.started_at)
             config.XHS_TIME_BOUNDS = time_bounds(filters, task.started_at)
             config.XHS_SEARCH_START_PAGE = settings["start_page"]
+            config.XHS_FIRST_PAGE_ONLY = any(shard.target in pair for pair in settings.get("rotation_pairs", []))
         config.DY_SORT, config.DY_CHANNEL = (
             filters.get("sort", 0),
             filters.get("search_channel", "aweme_general"),
@@ -153,16 +154,19 @@ def run():
         return 0
     except RawArchiveError as exc:
         print(str(exc), file=sys.stderr)
-        return 1
+        return 43
     except ctx.BoundaryExit as exc:
-        return {"awaiting_login": 21, "controlled": 23, "lost": 23, "proxy_expired": 22}.get(exc.outcome, 1)
+        return {"awaiting_login": 21, "controlled": 23, "lost": 23, "proxy_expired": 22,
+                "service_wait": 36, "budget": 37, "authorization": 38, "invalid_response": 39, "pagination_stalled": 40,
+                "risk_wait": 41, "source_budget": 42, "media_disk": 45, "media_storage": 46,
+                "media_fetch": 47}.get(exc.outcome, 1)
     except ProfileBusy:
         return 24
     except SystemExit:
         # Several legacy login routines exit(0) on QR timeout.
         return 21
     except BaseException as exc:
-        from httpx import ProxyError
+        from httpx import ProxyError, RequestError
         from tenacity import RetryError
 
         if isinstance(exc, RetryError) and exc.last_attempt.failed:
@@ -191,6 +195,8 @@ def run():
             return 21
         if type(exc).__name__ == "SessionTargetUnavailable":
             return 35
+        if type(exc).__name__ == "DataFetchError":
+            return 39
         if type(exc).__name__ == "VerificationRequiredError":
             return 30 if exc.status_code == 471 else 29
         if type(exc).__name__ == "RateLimitError":
@@ -203,6 +209,8 @@ def run():
             return 34
         if type(exc).__name__ in ("IPBlockError", "PlatformAccessError"):
             return 28
+        if isinstance(exc, RequestError):
+            return 44
         if type(exc).__name__ == "LoginError":
             return 21
         # Only a class and source location leave the child. Platform payloads stay private.

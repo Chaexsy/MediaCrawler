@@ -6,10 +6,11 @@ import os
 import time
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import select
-from database import models as r, task_models as m
+from sqlalchemy import func, select
+from database import models as r, task_models as m, lead_state
 from api.services.task_store import get_task_repository, report, utcnow
 
 TABLES = {
@@ -40,12 +41,34 @@ class BoundaryExit(BaseException):
         self.outcome = outcome
 
 
+class PageProgress:
+    """Stop stalled pagination before a repeated page can start more work."""
+
+    def __init__(self, cursor=None):
+        self.cursors = {str(cursor)} if cursor is not None else set()
+        self.pages = set()
+
+    def check(self, ids=(), *, cursor=None, more=False):
+        if not active():
+            return
+        keys = sorted({str(value) for value in ids if value})
+        if more:
+            if not keys or cursor in (None, "") or str(cursor) in self.cursors:
+                raise BoundaryExit("pagination_stalled")
+            self.cursors.add(str(cursor))
+        if keys:
+            signature = hashlib.sha256(json.dumps(keys).encode()).digest()
+            if signature in self.pages:
+                raise BoundaryExit("pagination_stalled")
+            self.pages.add(signature)
+
+
 def active():
     return bool(os.environ.get("MEDIACRAWLER_LEASE"))
 
 
 @asynccontextmanager
-async def ownership():
+async def ownership(*, recording_response=False):
     repo = get_task_repository()
     async with repo.write() as db:
         shard = await db.scalar(
@@ -56,7 +79,8 @@ async def ownership():
         if not shard:
             raise BoundaryExit("lost")
         task = await db.get(m.CrawlerTask, shard.task_id)
-        if task.control_requested:
+        # An in-flight response can still impose a longer restriction after a pause.
+        if task.control_requested and not recording_response:
             raise BoundaryExit("controlled")
         yield db, task, shard
 
@@ -65,6 +89,13 @@ async def boundary():
     if active():
         async with ownership():
             pass
+
+
+async def pending_images(get_downloader):
+    import config
+    if active() and config.ENABLE_GET_MEDIA:
+        from api.services.media_store import drain
+        await drain(get_downloader)
 
 
 def scope_key(stage, subject):
@@ -100,6 +131,7 @@ async def checkpoint(stage, subject="", **state):
             )
             db.add(row)
         task.checkpoint_version += 1
+        shard.last_progress_at = utcnow()
         row.version, row.payload_json = task.checkpoint_version, json.dumps(state)
         task.current_target = shard.target
         for key in ("page", "offset", "cursor", "since_id", "search_id"):
@@ -109,6 +141,10 @@ async def checkpoint(stage, subject="", **state):
                     setattr(shard, "current_" + key, state[key])
         if stage in ("search", "creator"):
             metrics = state.get("metrics")
+            if (metrics is not None or state.get("done")) and not state.get("stop_reason"):
+                task.last_page_at = shard.last_progress_at
+                account = await db.get(m.CrawlerAccount, shard.account_id)
+                account.last_business_at = task.last_page_at
             page_label = f"第 {state['completed_page']} 页" if "completed_page" in state else "本页"
             message = (
                 f"{page_label}：新增 {metrics['saved']}，重复 {metrics['duplicates']}，"
@@ -128,36 +164,198 @@ async def checkpoint(stage, subject="", **state):
             )
 
 
-async def full(kind):
+async def comment_full(db, task, content_id):
+    if task.total_comment_quota is not None and task.comment_count >= task.total_comment_quota:
+        return True
+    settings = json.loads(task.storage_json)
+    if settings.get("comment_per_round") and task.round_comments >= settings["comment_per_round"]:
+        return True
+    if content_id and settings.get("comment_per_post"):
+        mapping = m.CrawlerTaskCommentMap
+        count = await db.scalar(select(func.count()).select_from(mapping).where(
+            mapping.task_id == task.task_id, mapping.run_number == task.run_number,
+            mapping.content_id == str(content_id)))
+        return count >= settings["comment_per_post"]
+    return False
+
+
+async def full(kind, content_id=None):
     if not active():
         return False
-    async with ownership() as (_, task, __):
-        limit = task.total_quota if kind == "content" else task.total_comment_quota
-        count = task.content_count if kind == "content" else task.comment_count
-        return limit is not None and count >= limit
+    async with ownership() as (db, task, _):
+        if kind == "comment":
+            return await comment_full(db, task, content_id)
+        return task.total_quota is not None and task.content_count >= task.total_quota
 
 
 async def admitted(content_id):
     if not active():
         return True
     async with ownership() as (db, task, _):
-        return bool(
-            await db.scalar(
-                select(m.CrawlerTaskContentMap.id).where(
-                    m.CrawlerTaskContentMap.task_id == task.task_id,
-                    m.CrawlerTaskContentMap.content_id == str(content_id),
-                )
-            )
-        )
+        mapping = m.CrawlerTaskContentMap
+        query = select(mapping.id).where(mapping.task_id == task.task_id, mapping.platform == task.platform,
+                                         mapping.content_id == str(content_id))
+        if task.platform in ("xhs", "dy", "wb"):
+            model, _, key = TABLES[task.platform]
+            query = query.join(model, getattr(model, key) == mapping.content_id).where(
+                model.withdrawn.is_(False), model.lead_status.in_(lead_state.OPEN_STATES))
+        return bool(await db.scalar(query))
 
 
-async def record_duplicate():
-    async with ownership() as (_, task, __):
-        task.duplicate_count += 1
-        count_page("duplicates")
+@dataclass
+class DetailHistory:
+    known: set
+    completed: set
+    apply: bool
+    cached: set
+    refresh: set
+    closed: set
 
 
-async def save(platform, item, comment=False):
+async def detail_history(ids):
+    """Look up a page under the existing source lease. Never pass a previous session to a new client."""
+    ids = {str(key) for key in ids if key}
+    async with ownership() as (db, task, shard):
+        source = await lead_state.grant(db, task, shard)
+        settings = json.loads(task.storage_json)
+        mapping = m.CrawlerTaskContentMap
+        known = set(await db.scalars(select(mapping.content_id).where(
+            mapping.task_id == task.task_id, mapping.platform == task.platform, mapping.content_id.in_(ids))))
+        scopes = {scope_key("detail", key): key for key in ids}
+        markers = await db.execute(select(m.CrawlerCheckpoint.scope, m.CrawlerCheckpoint.payload_json).where(
+            m.CrawlerCheckpoint.shard_id == shard.shard_id, m.CrawlerCheckpoint.scope.in_(scopes)))
+        completed = {scopes[key] for key, payload in markers if json.loads(payload).get("done")}
+        model, _, key = TABLES[task.platform]
+        rows = (await db.execute(select(getattr(model, key).label("identity"), model.observed_source,
+            model.observed_grant, model.reusable_detail, model.observed_us, model.withdrawn, model.lead_status,
+            model.add_ts).where(getattr(model, key).in_(ids)))).all()
+        now = time.time_ns() // 1000
+        closed = {row.identity for row in rows if row.withdrawn or row.lead_status not in lead_state.OPEN_STATES}
+        cached = {row.identity for row in rows if lead_state.reusable(row, source, now)}
+        hits = await lead_state.query_hits(db, task, shard, ids)
+        for identity in known.intersection(hits):
+            hits[identity].admitted = True
+        remaining = max(0, settings.get("refresh_budget", 0) - task.refresh_used)
+        eligible = known - closed
+        due = [row for row in rows if row.identity in eligible and lead_state.same_scope(row, source)
+               and (row.observed_us or 0) <= now - lead_state.FRESH_US]
+        due.sort(key=lambda row: (row.lead_status != "review", -(row.add_ts or 0), row.observed_us or 0))
+        return DetailHistory(known, completed, settings.get("savings_mode") == "apply", cached,
+                             {row.identity for row in due[:remaining]}, closed)
+
+
+async def reuse_detail(platform, identity):
+    """A stale cache hint falls back to normal acquisition. A rejected hit still saved a request."""
+    result = await save(platform, {TABLES[platform][2]: identity}, reuse=True)
+    return result is not None
+
+
+async def skip_detail(platform, history, identity):
+    """Evaluate cached details in original page order so the quota goes to the first eligible hit."""
+    if identity in history.closed:
+        return True
+    if identity not in history.cached:
+        return False
+    if not history.apply:
+        await record_detail_savings(0, 1, 0)
+        return False
+    return await reuse_detail(platform, identity)
+
+
+async def refresh_existing(platform, fetch, store):
+    """Use an optional, metered detail read for old matches missing from fresh list responses."""
+    if not active():
+        return
+    async with ownership() as (db, task, shard):
+        remaining = json.loads(task.storage_json).get("refresh_budget", 0) - task.refresh_used
+        if remaining <= 0:
+            return
+        source = await lead_state.grant(db, task, shard)
+        model, _, field = TABLES[platform]
+        key = getattr(model, field)
+        mapping = m.CrawlerTaskContentMap
+        targets = list(await db.scalars(select(key).join(mapping, mapping.content_id == key).where(
+            mapping.task_id == task.task_id, mapping.platform == platform,
+            model.observed_source == source.source_id, model.observed_grant == source.version,
+            model.withdrawn.is_(False), model.lead_status.in_(lead_state.OPEN_STATES),
+            model.observed_us <= time.time_ns() // 1000 - lead_state.FRESH_US,
+        ).order_by((model.lead_status == "review").desc(), model.add_ts.desc(), model.observed_us).limit(remaining)))
+    token = lead_state.refreshing.set(True)
+    try:
+        for identity in targets:
+            result = await fetch(identity)
+            post = result.get("mblog", {}) if platform == "wb" and result else result
+            if not post or str(post.get("id" if platform == "wb" else field)) != identity:
+                raise BoundaryExit("invalid_response")
+            if platform == "wb" and post.get("longTextContent"):
+                post["text"] = post["longTextContent"]
+            await store(result)
+    except lead_state.RefreshExhausted:
+        return
+    finally:
+        lead_state.refreshing.reset(token)
+
+
+async def record_detail_savings(duplicates, would_skip, skipped):
+    if not (duplicates or would_skip or skipped):
+        return
+    from api.services.source_control import increment, usage_key
+    async with ownership() as (db, task, shard):
+        task.duplicate_count += duplicates
+        account = await db.get(m.CrawlerAccount, shard.account_id)
+        source = await db.get(m.CrawlerSource, account.source_id)
+        await increment(db, usage_key(task, shard, source, "detail", utcnow()),
+                        would_skip=would_skip, skipped=skipped)
+
+
+async def allow_metadata(note, missing_place):
+    if lead_state.refreshing.get():
+        return False
+    if not active():
+        return True
+    from api.services.source_control import METADATA_MISS_LIMIT, increment, usage_key, used_today
+    from config.task_filters import rejection_reason
+
+    async with ownership() as (db, task, shard):
+        account = await db.get(m.CrawlerAccount, shard.account_id)
+        source = await db.get(m.CrawlerSource, account.source_id)
+        now = utcnow()
+        key = usage_key(task, shard, source, "metadata", now)
+        if ("metadata" not in json.loads(source.operations_json) or source.metadata_misses >= METADATA_MISS_LIMIT
+                or used_today(source, now) >= source.daily_budget
+                or task.request_budget is not None and task.requests_used >= task.request_budget):
+            await increment(db, key, skipped=1)
+            return False
+        filters = json.loads(task.filters_json)
+        reason = rejection_reason("xhs", note, filters, [], reference_time=task.started_at)
+        # A public IP region alone cannot satisfy a missing place or a city filter.
+        unnecessary = not missing_place or reason == "发布时间" or (filters.get("city") and not reason)
+        if unnecessary:
+            apply = json.loads(task.storage_json).get("savings_mode") == "apply"
+            await increment(db, key, skipped=int(apply), would_skip=int(not apply))
+            return not apply
+        return True
+
+
+async def metadata_result(*, matched, new_place, new_ip):
+    if not active():
+        return
+    from api.services.source_control import METADATA_MISS_LIMIT, increment, usage_key
+
+    async with ownership(recording_response=True) as (db, task, shard):
+        account = await db.get(m.CrawlerAccount, shard.account_id)
+        source = await db.get(m.CrawlerSource, account.source_id)
+        await increment(db, usage_key(task, shard, source, "metadata", utcnow()),
+                        matched=int(matched), new_place=int(new_place), ip_only=int(new_ip and not new_place),
+                        no_gain=int(not new_place and not new_ip))
+        if matched:
+            source.metadata_misses = 0 if new_place else source.metadata_misses + 1
+            if source.metadata_misses == METADATA_MISS_LIMIT:
+                report(db, task, "连续 20 次有效补查未新增地点，已暂停此来源的地点补查，请在账号中心复核",
+                       "metadata_paused", "warning", shard.shard_id)
+
+
+async def save(platform, item, comment=False, *, reuse=False):
     """Commit the canonical row, first-hit attribution and shared quota in the same transaction."""
     content_model, comment_model, content_key = TABLES[platform]
     model, mapping, key = (
@@ -169,6 +367,33 @@ async def save(platform, item, comment=False):
     if not business_id:
         return False
     async with ownership() as (db, task, shard):
+        if platform != task.platform:
+            raise BoundaryExit("authorization")
+        map_key = "comment_id" if comment else "content_id"
+        known = await db.scalar(select(mapping.id).where(
+            mapping.task_id == task.task_id, mapping.platform == platform, getattr(mapping, map_key) == business_id))
+        versioned = not comment and platform in ("xhs", "dy", "wb")
+        count = "comment_count" if comment else "content_count"
+        limit = task.total_comment_quota if comment else task.total_quota
+        at_limit = limit is not None and getattr(task, count) >= limit
+        if versioned:
+            row = await db.scalar(select(model).where(getattr(model, key) == business_id))
+            hits = await lead_state.query_hits(db, task, shard, [business_id])
+            hit = hits.get(business_id)
+            if reuse:
+                source = await lead_state.grant(db, task, shard)
+                if not lead_state.reusable(row, source, time.time_ns() // 1000):
+                    return None
+                from api.services.source_control import increment, usage_key
+                await increment(db, usage_key(task, shard, source, "detail", utcnow()), skipped=1)
+                item = {c.key: getattr(row, c.key) for c in model.__table__.columns}
+                if hit:
+                    hit.reused = True
+            elif lead_state.refreshing.get() and not known:
+                return False
+            if platform == "xhs" and not reuse:
+                from config.regions import public_ip_location
+                item = {**item, "ip_location": public_ip_location(item) or None}
         if not comment:
             from config.task_filters import content_log_title, published_at, rejection_reason
 
@@ -180,6 +405,13 @@ async def save(platform, item, comment=False):
                 json.loads(task.targets_json),
                 reference_time=task.started_at,
             )
+            if versioned and not reuse:
+                row = await lead_state.observe(db, task, shard, model, business_id, item, row,
+                                               allow_insert=not at_limit and not reason)
+                if row is not None:
+                    shard.last_progress_at = utcnow()
+                if not reason and (row is None or row.withdrawn):
+                    return False
             if reason:
                 count_page({"发布时间": "time", "城市或地点": "location"}[reason])
                 message = f"内容 {business_id}《{content_log_title(item)}》未通过{reason}筛选"
@@ -204,87 +436,74 @@ async def save(platform, item, comment=False):
             )
         ):
             return False
-        map_key = "comment_id" if comment else "content_id"
-        if await db.scalar(
-            select(mapping.id).where(
-                mapping.task_id == task.task_id, getattr(mapping, map_key) == business_id
-            )
-        ):
+        if versioned and hit and (known or not at_limit):
+            hit.admitted = True
+            if not known:
+                hit.first_hit = True
+        if known:
+            if lead_state.refreshing.get():
+                return False
             task.duplicate_count += 1
             if not comment:
                 count_page("duplicates")
             return False
-        count = "comment_count" if comment else "content_count"
-        limit = task.total_comment_quota if comment else task.total_quota
-        if limit is not None and getattr(task, count) >= limit:
+        if at_limit:
             return False
-        values = {
-            k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
-            for k, v in item.items()
-            if k in model.__table__.c and k not in ("id", "add_ts")
-        }
-        values["last_modify_ts"] = int(time.time() * 1000)
-        if platform == "xhs" and comment:
-            values["sub_comment_count"] = int(values.get("sub_comment_count") or 0)
-        row = await db.scalar(select(model).where(getattr(model, key) == business_id))
-        from config.regions import note_region, public_ip_location
-
-        if platform == "xhs":
-            values["ip_location"] = public_ip_location(item) or None
-
-        previous = (
-            {column.key: getattr(row, column.key) for column in model.__table__.columns}
-            if row else None
-        )
-        values.update(note_region(values, previous))
-        if row is None:
-            row = model(**values, add_ts=values["last_modify_ts"])
-            db.add(row)
-        else:
-            if platform == "xhs":
-                if (
-                    not comment
-                    and values.get("location")
-                    and values["location"] != row.location
-                ):
-                    row.app_location_label = None
-                # A later detail response can omit fields present in an earlier capture.
-                for field in ("nickname", "location", "source_keyword", "ip_location"):
-                    if not values.get(field):
-                        values.pop(field, None)
-            for name, value in values.items():
-                setattr(row, name, value)
-        await db.flush()
-        extras = {"content_id": str(item.get(content_key) or "")} if comment else {}
-        db.add(
-            mapping(
-                task_id=task.task_id,
-                platform=platform,
-                shard_id=shard.shard_id,
-                account_id=shard.account_id,
-                result_table=model.__tablename__,
-                result_id=str(row.id),
-                **{map_key: business_id},
-                **extras,
-            )
-        )
+        if comment and await comment_full(db, task, item.get(content_key)):
+            return False
+        if not versioned:
+            row = await save_unversioned(db, platform, model, key, business_id, item)
+        extras = {"content_id": str(item.get(content_key) or ""), "run_number": task.run_number} if comment else {}
+        db.add(mapping(
+            task_id=task.task_id, platform=platform, shard_id=shard.shard_id, account_id=shard.account_id,
+            result_table=model.__tablename__, result_id=str(row.id), **{map_key: business_id}, **extras,
+        ))
         if not comment:
-            # A detail and its durable completion marker must commit together.
+            if versioned:
+                run = await db.get(m.CrawlerTaskRun, (task.task_id, task.run_number))
+                if run and run.new_content_count is not None:
+                    run.new_content_count += 1
             task.checkpoint_version += 1
-            db.add(
-                m.CrawlerCheckpoint(
-                    task_id=task.task_id,
-                    shard_id=shard.shard_id,
-                    scope=scope_key("detail", business_id),
-                    boundary="detail",
-                    version=task.checkpoint_version,
-                    payload_json=json.dumps({"done": True, "content_id": business_id}),
-                )
-            )
+            db.add(m.CrawlerCheckpoint(
+                task_id=task.task_id, shard_id=shard.shard_id, scope=scope_key("detail", business_id),
+                boundary="detail", version=task.checkpoint_version,
+                payload_json=json.dumps({"done": True, "content_id": business_id}),
+            ))
         setattr(task, count, getattr(task, count) + 1)
+        if comment:
+            task.round_comments += 1
+        shard.last_progress_at = utcnow()
         if not comment:
             count_page("saved")
         return True
+
+
+async def save_unversioned(db, platform, model, key, business_id, item):
+    from config.regions import note_region, public_ip_location
+
+    values = {
+        k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+        for k, v in item.items() if k in model.__table__.c and k not in ("id", "add_ts")
+    }
+    values["last_modify_ts"] = int(time.time() * 1000)
+    row = await db.scalar(select(model).where(getattr(model, key) == business_id))
+    if platform == "xhs":
+        values["sub_comment_count"] = int(values.get("sub_comment_count") or 0)
+        values["ip_location"] = public_ip_location(item) or None
+        if row:
+            for field in ("nickname", "ip_location"):
+                if not values.get(field):
+                    values.pop(field, None)
+    previous = {column.key: getattr(row, column.key) for column in model.__table__.columns} if row else None
+    values.update(note_region(values, previous))
+    if row is None:
+        row = model(**values, add_ts=values["last_modify_ts"])
+        db.add(row)
+    else:
+        for name, value in values.items():
+            setattr(row, name, value)
+    await db.flush()
+    return row
 
 
 async def login_state(verified):
@@ -293,6 +512,7 @@ async def login_state(verified):
     async with ownership() as (db, task, shard):
         account = await db.get(m.CrawlerAccount, shard.account_id)
         if verified:
+            shard.last_progress_at = utcnow()
             account.login_status, account.needs_attention, account.last_verified_at = (
                 "verified",
                 False,

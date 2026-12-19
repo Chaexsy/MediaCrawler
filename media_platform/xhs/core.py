@@ -37,13 +37,14 @@ from tenacity import RetryError
 
 import config
 from config.regions import public_ip_location
-from database import task_mapping as managed
+from database import task_mapping as managed, lead_state
 from base.base_crawler import AbstractCrawler
-from media_downloader import MediaDownloader
+from media_downloader import MediaDownloader, MediaType
 from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import utils
+from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -73,6 +74,74 @@ async def gather_requests(requests):
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+async def save_managed_page(crawler, candidates, id_field):
+    """Commit each detail before the next request. Comments use this page's access context."""
+    ids = [str(item[id_field]) for item in candidates if item.get(id_field)]
+    page_observation = lead_state.latest.get()
+    history = await managed.detail_history(ids)
+    known, completed, apply = history.known, history.completed, history.apply
+    seen = set()
+    comments = {}
+    duplicates = would_skip = skipped = 0
+    semaphore = asyncio.Semaphore(1)
+    at_limit = await managed.full("content")
+    for item in candidates:
+        identity = str(item.get(id_field) or "")
+        if not identity:
+            managed.count_page("unavailable")
+            continue
+        if lead_state.explicit_withdrawal(item) or lead_state.explicit_withdrawal(item.get("note_card") or {}):
+            await managed.save("xhs", {"note_id": identity, "withdrawn": True, "_observation": page_observation})
+            continue
+        if identity in history.closed:
+            continue
+        refresh = identity in history.refresh and identity not in seen
+        previous = identity in completed
+        reusable = identity in known or identity in seen
+        if not refresh and (previous or (apply and reusable)):
+            duplicates += 1
+            skipped += int(not previous)
+            managed.count_page("duplicates")
+            comments.setdefault(identity, item.get("xsec_token"))
+            continue
+        if at_limit and not refresh:
+            if identity in known:
+                comments.setdefault(identity, item.get("xsec_token"))
+            continue
+        if identity in history.cached and identity not in known:
+            if apply and await managed.reuse_detail("xhs", identity):
+                seen.add(identity)
+                comments[identity] = item.get("xsec_token")
+                at_limit = await managed.full("content")
+                continue
+            if not apply:
+                would_skip += 1
+        if reusable and not refresh:
+            would_skip += 1
+        token = lead_state.refreshing.set(refresh)
+        try:
+            detail = await crawler.get_note_detail_async_task(
+                note_id=identity, xsec_source=item.get("xsec_source"),
+                xsec_token=item.get("xsec_token"), semaphore=semaphore,
+            )
+        except lead_state.RefreshExhausted:
+            continue
+        finally:
+            lead_state.refreshing.reset(token)
+        if not detail:
+            managed.count_page("unavailable")
+            continue
+        if str(detail.get("note_id")) != identity:
+            raise DataFetchError("小红书详情与候选笔记不匹配")
+        await xhs_store.update_xhs_note(detail)
+        seen.add(identity)
+        comments[identity] = detail.get("xsec_token") or item.get("xsec_token")
+        await crawler.download_media(detail)
+        at_limit = await managed.full("content")
+    await managed.record_detail_savings(duplicates, would_skip, skipped)
+    return list(comments), list(comments.values())
 
 
 class XiaoHongShuCrawler(AbstractCrawler):
@@ -105,7 +174,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 await self.browser_context.clear_cookies(name="web_session")
             self.context_page = await self.browser_context.new_page()
             self.user_agent = await self.context_page.evaluate("() => navigator.userAgent")
-            await self.context_page.goto(self.index_url)
+            await guarded_navigation(self.context_page, self.index_url, "xhs")
 
             # Create a client to interact with the Xiaohongshu website.
             self.xhs_client = await self.create_xhs_client(httpx_proxy_format)
@@ -139,6 +208,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 raise managed.BoundaryExit("awaiting_login")
         if await managed.login_state(True):
             return
+        await managed.pending_images(self._get_media_downloader)
         crawler_type_var.set(config.CRAWLER_TYPE)
         if config.CRAWLER_TYPE == "search":
             await self.search()
@@ -256,7 +326,11 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         publish_time=publish_time,
                     )
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Search notes response: {notes_res}")
+                    if managed.active() and (not isinstance(notes_res, dict) or not isinstance(notes_res.get("items"), list)):
+                        raise DataFetchError("小红书搜索响应缺少结果列表")
                     if not notes_res or not notes_res.get("items"):
+                        if managed.active() and notes_res.get("has_more") in (1, "1"):
+                            raise managed.BoundaryExit("pagination_stalled")
                         utils.logger.info("[XiaoHongShuCrawler.search] No more content!")
                         await managed.checkpoint("search", page=page, search_id=search_id, native_time=publish_time, done=True)
                         break
@@ -280,37 +354,32 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         if managed.active() and card_outside_window(item.get("note_card") or {}, *bounds):
                             metrics["time"] += 1
                             continue
-                        if managed.active() and not config.ENABLE_GET_MEDIA and (await managed.progress("detail", item.get("id"))).get("done"):
-                            await managed.record_duplicate()
-                            note_ids.append(item.get("id"))
-                            xsec_tokens.append(item.get("xsec_token"))
-                            continue
                         candidates.append(item)
-                    semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
-                    task_list = [
-                        self.get_note_detail_async_task(
-                            note_id=post_item.get("id"),
-                            xsec_source=post_item.get("xsec_source"),
-                            xsec_token=post_item.get("xsec_token"),
-                            semaphore=semaphore,
-                        ) for post_item in candidates
-                    ]
-                    note_details = await gather_requests(task_list)
-                    for note_detail in note_details:
-                        if note_detail:
-                            await xhs_store.update_xhs_note(note_detail)
-                            await self.download_media(note_detail)
-                            note_ids.append(note_detail.get("note_id"))
-                            xsec_tokens.append(note_detail.get("xsec_token"))
+                    if managed.active():
+                        note_ids, xsec_tokens = await save_managed_page(self, candidates, "id")
+                    else:
+                        semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+                        note_details = await gather_requests([
+                            self.get_note_detail_async_task(
+                                note_id=item.get("id"), xsec_source=item.get("xsec_source"),
+                                xsec_token=item.get("xsec_token"), semaphore=semaphore,
+                            ) for item in candidates
+                        ])
+                        for note_detail in note_details:
+                            if note_detail:
+                                await xhs_store.update_xhs_note(note_detail)
+                                await self.download_media(note_detail)
+                                note_ids.append(note_detail.get("note_id"))
+                                xsec_tokens.append(note_detail.get("xsec_token"))
                     page += 1
-                    utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {note_details}")
                     await self.batch_get_note_comments(note_ids, xsec_tokens)
 
-                    done = not notes_res.get("has_more") or await managed.full("content")
+                    done = (not notes_res.get("has_more") or await managed.full("content")
+                            or managed.active() and getattr(config, "XHS_FIRST_PAGE_ONLY", False))
                     await managed.checkpoint(
                         "search", page=page, search_id=search_id, native_time=publish_time,
                         done=done, completed_page=page - 1, metrics=metrics,
-                        unavailable=sum(detail is None for detail in note_details),
+                        unavailable=metrics["unavailable"],
                         page_signature=signature, repeated_pages=repeated_pages,
                     )
                     if done:
@@ -344,6 +413,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 if createor_info:
                     await xhs_store.save_creator(user_id, creator=createor_info)
             except ValueError as e:
+                if managed.active():
+                    raise DataFetchError("小红书作者链接或页面数据无效") from e
                 utils.logger.error(f"[XiaoHongShuCrawler.get_creators_and_notes] Failed to parse creator URL: {e}")
                 continue
             except (IPBlockError, PlatformAccessError) as e:
@@ -377,6 +448,10 @@ class XiaoHongShuCrawler(AbstractCrawler):
 
     async def fetch_creator_notes_detail(self, note_list: List[Dict]):
         """Concurrently obtain the specified post list and save the data"""
+        if managed.active():
+            ids, tokens = await save_managed_page(self, note_list, "note_id")
+            await self.batch_get_note_comments(ids, tokens)
+            return
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         task_list = [
             self.get_note_detail_async_task(
@@ -394,10 +469,6 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 await self.download_media(note_detail)
             else:
                 managed.count_page("unavailable")
-
-        if managed.active():
-            saved = [n for n in note_details if n]
-            await self.batch_get_note_comments([n['note_id'] for n in saved], [n.get('xsec_token','') for n in saved])
 
     async def get_specified_notes(self):
         """Get the information and comments of the specified post
@@ -473,14 +544,23 @@ class XiaoHongShuCrawler(AbstractCrawler):
 
                 missing_place = not xhs_store.extract_note_location(note_detail)
                 missing_ip_location = not public_ip_location(note_detail)
-                if note_detail.get("note_id") == note_id and (missing_place or missing_ip_location):
+                if (note_detail.get("note_id") == note_id and not lead_state.explicit_withdrawal(note_detail)
+                        and (missing_place or missing_ip_location)
+                        and await managed.allow_metadata(note_detail, missing_place)):
                     await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                     metadata = await self.xhs_client.get_share_metadata(note_id, xsec_source, xsec_token)
+                    await managed.metadata_result(
+                        matched=bool(metadata) or getattr(self.xhs_client, "last_metadata_matched", False) is True,
+                        new_place=bool(missing_place and metadata.get("location")),
+                        new_ip=bool(missing_ip_location and metadata.get("ip_location")),
+                    )
                     if missing_place and metadata.get("location"):
                         note_detail["location"] = metadata["location"]
                     if missing_ip_location and metadata.get("ip_location"):
                         note_detail["ip_location"] = metadata["ip_location"]
                 note_detail.update({"xsec_token": xsec_token, "xsec_source": xsec_source})
+                if managed.active():
+                    note_detail["_observation"] = lead_state.latest.get()
 
                 # Sleep after fetching note detail
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
@@ -507,6 +587,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 utils.logger.error(f"[XiaoHongShuCrawler.get_note_detail_async_task] Get note detail error: {ex}")
                 return None
             except KeyError as ex:
+                if managed.active():
+                    raise DataFetchError("笔记详情缺少必要字段") from ex
                 utils.logger.error(f"[XiaoHongShuCrawler.get_note_detail_async_task] have not fund note detail note_id:{note_id}, err: {ex}")
                 return None
 
@@ -589,17 +671,17 @@ class XiaoHongShuCrawler(AbstractCrawler):
         utils.logger.info("[XiaoHongShuCrawler.close] Browser context closed ...")
 
     async def download_media(self, note_detail: Dict) -> None:
-        """下载笔记的媒体资源（封面、视频或图文图片）
+        """下载静态图片或视频预览图。
 
         Args:
             note_detail: 笔记详情（原始 note_card 结构）
         """
         if not config.ENABLE_GET_MEDIA:
             return
-        if managed.active() and not await managed.admitted(note_detail.get("note_id")):
-            return
+        if managed.active():
+            return await managed.pending_images(self._get_media_downloader)
         try:
-            items = xhs_media.build_media_items(note_detail)
+            items = [i for i in xhs_media.build_media_items(note_detail) if i.media_type == MediaType.IMAGE]
             if items:
                 await self._get_media_downloader().download_all(items)
         except Exception as exc:
@@ -613,6 +695,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
         if self._media_downloader is None:
             self._media_downloader = MediaDownloader(
                 platform="xhs",
+                request_guard=self.xhs_client.request_guard if managed.active() else None,
                 proxy=getattr(self.xhs_client, "proxy", None),
                 extra_headers=self._media_headers(),
             )

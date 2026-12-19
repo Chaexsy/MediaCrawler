@@ -51,15 +51,19 @@ function SwitchDialog({ task, onClose }: { task: TaskRecord; onClose: () => void
     },
   })
   return <Modal title="切换任务账号" onClose={onClose}>
-    {change.isSuccess ? <p role="status">账号已切换，任务保持暂停。关闭窗口后可点击继续。</p> : <>
+    {change.isSuccess ? <p role="status">已切换至 {accounts.data?.find(a => a.account_id === account)?.name || account}，任务保持暂停。{current.data?.shards.filter(s => !['completed', 'skipped'].includes(s.status)).length} 个未完成分片将从第 {task.storage.start_page} 页重新开始。后续轮次使用新账号。</p> : <>
       <p>{ready ? '分片已退出，可以选择新账号。' : '正在保存进度并等待所有分片退出。'}</p>
       <p>所有未完成分片将从配置起始页重扫。已采集数据按业务 ID 去重，首次采集账号保留。</p>
       {current.data?.risk_blocked && <p className="notice">该任务存在待处理风险。切换完成后，仍需在账号中心登记处理结果才能继续。</p>}
       <label>新账号<select aria-label="新账号" disabled={!ready || change.isPending} value={account} onChange={e => { setAccount(e.target.value); submission.current = null }}>
         <option value="">请选择同平台账号</option>
-        {accounts.data?.map(a => <option key={a.account_id} value={a.account_id} disabled={a.busy || a.risk_state !== 'clear'}>
-          {a.name} · {a.login_status === 'verified' ? '已登录' : '需要验证登录'}{a.busy ? ' · 使用中' : ''}{a.risk_state !== 'clear' ? ' · 风险待处理' : ''}
-        </option>)}
+        {accounts.data?.map(a => {
+          const cooling = a.cooldown_until && Date.parse(a.cooldown_until) > Date.now()
+          const same = current.data?.account_ids.length === 1 && current.data.account_ids[0] === a.account_id
+          return <option key={a.account_id} value={a.account_id} disabled={same || a.busy || !!cooling || a.risk_state !== 'clear'}>
+            {a.name} · {a.login_status === 'verified' ? '已登录' : '需要验证登录'}{same ? ' · 当前账号' : ''}{a.busy ? ' · 使用中' : ''}{cooling ? ' · 限频等待中' : ''}{a.risk_state !== 'clear' ? ' · 风险待处理' : ''}
+          </option>
+        })}
       </select></label>
       <div className="task-actions"><button className="primary" disabled={!ready || !account || change.isPending} onClick={() => change.mutate()}>确认切换并保持暂停</button></div>
     </>}

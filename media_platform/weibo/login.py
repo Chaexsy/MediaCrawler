@@ -85,7 +85,8 @@ class WeiboLogin(AbstractLogin):
     async def login_by_qrcode(self):
         """login weibo website and keep webdriver login state"""
         utils.logger.info("[WeiboLogin.login_by_qrcode] Begin login weibo by qrcode ...")
-        await self.context_page.goto(self.weibo_sso_login_url)
+        from tools.request_guard import guarded_navigation
+        await guarded_navigation(self.context_page, self.weibo_sso_login_url, "wb")
         # find login qrcode
         qrcode_img_selector = "xpath=//img[@class='w-full h-full']"
         base64_qrcode_img = await utils.find_login_qrcode(

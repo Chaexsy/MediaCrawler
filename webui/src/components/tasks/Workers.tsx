@@ -72,7 +72,7 @@ export function Workers({
     onSuccess: (_, { accepting }) =>
       setMessage(
         accepting
-          ? '已恢复接单，Worker 将领取队列中的分片。'
+          ? '已开启接单，浏览器任务还需通过环境检查。'
           : '已暂停接单，当前分片完成后将保持空闲。',
       ),
     onSettled: refresh,
@@ -167,6 +167,7 @@ export function Workers({
                   </span>
                 </div>
               </header>
+              {worker.online && !worker.browser_ready && <p role="alert">浏览器环境检查未通过，已暂停三平台浏览器任务接单。系统将自动复检。</p>}
               <dl className="worker-meta">
                 <div>
                   <dt>主机</dt>

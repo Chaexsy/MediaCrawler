@@ -128,6 +128,16 @@ async def remove(repo, request):
             await db.execute(delete(model).where(model.id.in_(ids)))
         await db.execute(delete(comments).where(comments.comment_id.in_(comment_ids)))
         await db.execute(delete(content).where(getattr(content, key).in_(content_ids)))
+        if content_ids:
+            await db.execute(delete(m.CrawlerMediaJob).where(
+                m.CrawlerMediaJob.platform == request.platform,
+                m.CrawlerMediaJob.result_id.in_(request.record_ids)))
+            await db.execute(delete(m.CrawlerContentChange).where(
+                m.CrawlerContentChange.platform == request.platform,
+                m.CrawlerContentChange.result_id.in_(request.record_ids)))
+            await db.execute(delete(m.CrawlerQueryHit).where(
+                m.CrawlerQueryHit.task_id.in_([t.task_id for t in tasks]),
+                m.CrawlerQueryHit.content_id.in_(content_ids)))
         # Clear only completion markers for deleted content. Page cursors and cumulative
         # quota usage remain valid, and encountering the same item again cannot clash.
         scopes = [

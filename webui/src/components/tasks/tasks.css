@@ -995,12 +995,18 @@ label.task-checks,
 .admin-modal.wide {
   width: min(1000px, calc(100vw - 40px));
 }
-.verification-intro { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 16px; }
+.verification-intro { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 12px; overflow-wrap: anywhere; }
 .verification-intro svg { flex: none; margin-top: 2px; color: #2863ad; }
+.verification-intro small { display: block; color: #607083; }
 .verification-intro p { margin: 6px 0 0; color: #607083; font-size: 13px; }
-.verification-screen { width: 100%; aspect-ratio: 8 / 5; background: #eff3f7; border: 1px solid #d7e0e9; border-radius: 6px; overflow: hidden; touch-action: none; user-select: none; }
+.verification-timer { display: inline-flex; align-items: center; gap: 5px; color: #086b74; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; }
+.verification-timer svg { color: inherit; margin: 0; }
+.verification-tools { display: flex; gap: 6px; margin-bottom: 10px; align-items: center; }
+.verification-tools button[aria-pressed=true] { background: #e5f7f6; border-color: #087f8c; color: #086b74; }
+.verification-screen { width: 100%; background: #eff3f7; outline: 1px solid #d7e0e9; border-radius: 6px; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.verification-screen.panning { cursor: grab; }
 .verification-screen:focus { outline: 2px solid #3478c9; outline-offset: 2px; }
-.verification-screen img { display: block; width: 100%; height: 100%; pointer-events: none; }
+.verification-screen img { display: block; height: auto; max-width: none; pointer-events: none; }
 .verification-loading { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 140px; color: #64748b; }
 .verification-conflict { display: flex; height: 100%; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: #52677c; text-align: center; }
 .verification-conflict p { margin: 0; }
@@ -1009,6 +1015,59 @@ label.task-checks,
 .verification-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .verification-actions button { display: inline-flex; align-items: center; gap: 6px; }
 .verification-actions .primary { margin-left: auto; }
+.mobile-verification {
+  min-height: 100dvh;
+  padding: max(16px, env(safe-area-inset-top)) 12px max(20px, env(safe-area-inset-bottom));
+  background: #f4f6f9;
+}
+.mobile-verification section {
+  margin: auto;
+  max-width: 960px;
+  padding: 20px;
+  background: white;
+  border: 1px solid #e1e7ed;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.mobile-verification h1 { display: flex; gap: 8px; align-items: center; font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+.mobile-verification h1 svg { color: #087f8c; }
+.mobile-verification p[role=status] { margin: 12px 0; }
+.mobile-verification .muted { margin-top: 12px; font-size: 13px; color: #607083; }
+.mobile-verification button { min-height: 44px; }
+.mobile-verification input { font-size: 16px; }
+@media (max-width: 600px) {
+  .mobile-verification { padding-inline: 0; background: white; }
+  .mobile-verification section { padding: 0 12px; border: none; }
+  .verification-intro { flex-wrap: wrap; gap: 6px; }
+  .verification-intro > svg { display: none; }
+  .verification-intro > div { flex: 1 1 170px; }
+  .verification-tools button { padding-inline: 10px; }
+}
+@media (orientation: landscape) and (max-height: 540px) and (min-width: 600px) {
+  .mobile-verification { padding: 8px max(10px, env(safe-area-inset-right)) 8px max(10px, env(safe-area-inset-left)); background: white; }
+  .mobile-verification section:has(.verification-screen) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 252px;
+    column-gap: 14px;
+    align-items: start;
+    border: none;
+    padding: 0;
+  }
+  .mobile-verification section:has(.verification-screen) h1,
+  .mobile-verification .verification-intro > svg { display: none; }
+  .mobile-verification .verification-screen {
+    grid-area: 1 / 1 / span 6 / 2;
+    position: sticky;
+    top: 8px;
+    max-width: calc((100dvh - 16px) * 1.6);
+    justify-self: center;
+  }
+  .mobile-verification .verification-intro { display: block; margin-bottom: 4px; }
+  .mobile-verification .verification-tools { gap: 4px; margin-bottom: 0; }
+  .mobile-verification .verification-input { margin: 6px 0; }
+  .mobile-verification button { padding-inline: 9px; min-height: 40px; }
+  .mobile-verification .verification-actions button { flex: 1; }
+}
 .modal-header {
   display: flex;
   align-items: center;
@@ -1050,6 +1109,61 @@ label.task-checks,
 .config-summary summary {
   cursor: pointer;
   color: #677e90;
+}
+.keyword-yield {
+  min-width: 0;
+  max-width: 100%;
+}
+.keyword-yield .task-heading,
+.lead-review .task-actions {
+  margin: 12px 0;
+  flex-wrap: wrap;
+}
+.keyword-yield .admin-table :is(th, td) {
+  padding: 10px 8px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.keyword-yield .admin-table :is(th, td):first-child {
+  text-align: left;
+  min-width: 92px;
+  overflow-wrap: anywhere;
+}
+.lead-review input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.lead-review small {
+  display: block;
+  color: #617487;
+  margin: 5px 0;
+}
+.lead-review p {
+  overflow-wrap: anywhere;
+  margin-top: 10px;
+}
+.task-panel + .task-panel {
+  margin-top: 18px;
+}
+.diagnostics {
+  margin-bottom: 18px;
+  background: white;
+  line-height: 1.7;
+}
+.diagnostics summary strong {
+  color: #385a72;
+}
+.diagnostic-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid #e7edf2;
+  overflow-wrap: anywhere;
+}
+.diagnostic-alert button {
+  flex-shrink: 0;
 }
 .config-summary dl {
   margin-top: 12px;

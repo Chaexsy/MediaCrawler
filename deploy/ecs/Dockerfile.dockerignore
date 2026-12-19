@@ -3,6 +3,9 @@
 .env
 .env.*
 **/mysql.env
+**/verification.env
+deploy/ecs-ssh.txt
+deploy/钉钉群机器人.txt
 .venv
 venv
 **/__pycache__

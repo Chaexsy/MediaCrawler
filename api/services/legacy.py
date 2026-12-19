@@ -39,7 +39,7 @@ class LegacyCrawler:
             login_type=request.login_type.value,
             targets=[t.strip() for t in target_text.replace("，", ",").split(",") if t.strip()],
             filters={},
-            account_ids=[],
+            account_ids=[request.account_id] if request.account_id else [],
             content_limit=request.max_notes_count or config.CRAWLER_MAX_NOTES_COUNT,
             comment_limit=request.max_comments_count or config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES,
             recovery_policy="auto" if platform in PLATFORMS else "manual",
@@ -52,12 +52,15 @@ class LegacyCrawler:
                     "enable_media",
                     "headless",
                     "start_page",
+                    "request_budget",
                     "save_option",
                 },
             ),
         )
         if not cfg["targets"]:
             raise ValueError("请提供采集目标")
+        if request.account_id and request.cookies:
+            raise ValueError("使用已登记账号时请在账号中心管理登录状态")
         await repo.create(cfg, legacy=True, cookie=request.cookies, queue=True)
         return True
 
@@ -76,16 +79,28 @@ class LegacyCrawler:
             "running": "running",
             "awaiting_login": "running",
             "pausing": "stopping",
+            "paused": "error",
             "stopping": "stopping",
             "failed": "error",
             "interrupted": "error",
         }.get(raw, "idle")
+        reason = task.get("source_block") or task.get("last_error")
+        if raw == "awaiting_login":
+            reason = reason or "等待账号登录"
+        if raw in ("paused", "pausing"):
+            reason = reason or "任务已暂停，需在工作台手动继续"
         return dict(
             status=status,
+            task_id=task.get("task_id"), error_code=task.get("error_code"),
+            requests_used=task.get("requests_used", 0), request_budget=task.get("request_budget"),
+            last_page_at=task.get("last_page_at"),
+            task_status=raw,
+            risk_blocked=task.get("risk_blocked", False),
+            blocked_reason=reason if raw in ("paused", "pausing", "awaiting_login", "failed", "interrupted") or task.get("risk_blocked") else None,
             platform=task.get("platform"),
             crawler_type=task.get("crawler_type"),
             started_at=task.get("started_at"),
-            error_message=task.get("last_error"),
+            error_message=reason if status == "error" else task.get("last_error"),
         )
 
     async def logs(self, limit=100, after_id=None):

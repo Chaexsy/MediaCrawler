@@ -48,6 +48,15 @@ if [[ ! -s $root/shared/sessions.env ]]; then
 fi
 "${compose[@]}" config -q
 mkdir -p "$root/backups"
+raw_dir=$root/shared/data/raw_responses
+raw_store=${MEDIACRAWLER_RAW_BACKUP_DIR:-$root/backups/raw-store}
+raw_snapshot(){ python3 "$dir/source/deploy/ecs/raw_backup.py" snapshot "$raw_dir" "$raw_store" "$@"; }
+if [[ -d $raw_dir ]]; then
+  raw_snapshot > raw-precopy.txt
+elif [[ -f $raw_store/latest ]]; then
+  echo 'Previous raw response directory missing' >&2
+  exit 1
+fi
 rollback(){
   printf 'Release failed; restoring %s\n' "$(basename "$fallback")" >&2
   "${compose[@]}" stop >/dev/null || true
@@ -80,18 +89,21 @@ gzip -t "$backup"
 sha256sum "$backup" > "$backup.sha256"
 sha256sum -c "$backup.sha256"
 printf '%s\n' "$backup" > database-backup.txt
-if [[ -d $root/shared/data/raw_responses ]]; then
-  raw_backup=$root/backups/raw_responses_${MEDIACRAWLER_RELEASE}_$(date -u +%Y%m%dT%H%M%SZ).tar.gz
-  tar -C "$root/shared/data" -czf "$raw_backup" raw_responses
-  gzip -t "$raw_backup"
-  sha256sum "$raw_backup" > "$raw_backup.sha256"
-  sha256sum -c "$raw_backup.sha256"
-  printf '%s\n' "$raw_backup" > raw-backup.txt
-fi
 # MySQL database grants are patterns. Use the same literal underscore scope as the existing ECS grant.
 app_account="'mediacrawler'@'172.18.0.0/16'"
 scoped_db='`media\_crawler`.*'
 admin_sql(){ docker exec birdie-mysql sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot --batch --skip-column-names -e "$1"' sh "$1"; }
+raw_table=$(admin_sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='media_crawler' AND table_name='crawler_raw_responses'")
+if [[ -d $raw_dir || -s raw-precopy.txt ]]; then
+  if [[ $raw_table == 1 ]]; then
+    admin_sql 'SELECT archive_path FROM media_crawler.crawler_raw_responses' | raw_snapshot --index-stdin --checkpoint "$backup" --checkpoint "$profile_backup" > raw-backup.txt
+  else
+    raw_snapshot --checkpoint "$backup" --checkpoint "$profile_backup" > raw-backup.txt
+  fi
+elif [[ $raw_table == 1 ]]; then
+  raw_count=$(admin_sql 'SELECT COUNT(*) FROM media_crawler.crawler_raw_responses')
+  [[ $raw_count == 0 ]]
+fi
 revision=$("${compose[@]}" run --no-deps --rm -T api python -m database.migrate --check)
 if [[ $revision == pending ]]; then
   granted=false
@@ -123,7 +135,7 @@ elif [[ $revision != current ]]; then
   echo 'Unexpected Alembic revision check output' >&2; false
 fi
 # Task deletion removes exclusively owned results and task metadata.
-for table in crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_account_switches xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
+for table in crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_query_hits crawler_content_changes crawler_account_switches crawler_task_runs crawler_media_jobs xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
   admin_sql "GRANT DELETE ON media_crawler.$table TO $app_account"
 done
 if [[ -d $root/shared/browser_data/xhs_user_data_dir && ! -d $root/shared/browser_data/accounts/xhs ]]; then
@@ -150,6 +162,8 @@ from datetime import datetime, timezone
 def read(file): return Path(file).read_text().strip()
 manifest = dict(release=os.environ['MEDIACRAWLER_RELEASE'], previous_release=read('previous-release.txt'),
                 rollback_release=read('rollback-release.txt'), image_id=read('image-id.txt'), archive_sha256=read('archive.sha256').split()[0],
-                database_backup=read('database-backup.txt'), activated_at=datetime.now(timezone.utc).isoformat())
+                database_backup=read('database-backup.txt'), profile_backup=read('profile-backup.txt'),
+                raw_backup=read('raw-backup.txt') if Path('raw-backup.txt').exists() else None,
+                activated_at=datetime.now(timezone.utc).isoformat())
 Path('release-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 PY

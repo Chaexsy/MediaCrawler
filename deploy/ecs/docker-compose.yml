@@ -28,6 +28,10 @@ x-heartbeat: &heartbeat
 services:
   api:
     <<: *runtime
+    env_file:
+      - ${MEDIACRAWLER_STATE_DIR}/mysql.env
+      - ${MEDIACRAWLER_STATE_DIR}/sessions.env
+      - ${MEDIACRAWLER_STATE_DIR}/media-read.env
     build:
       context: ../..
       dockerfile: deploy/ecs/Dockerfile
@@ -59,6 +63,12 @@ services:
     healthcheck: *heartbeat
   worker:
     <<: *runtime
+    env_file:
+      - ${MEDIACRAWLER_STATE_DIR}/mysql.env
+      - ${MEDIACRAWLER_STATE_DIR}/sessions.env
+      - ${MEDIACRAWLER_STATE_DIR}/media-write.env
+      - path: ${MEDIACRAWLER_STATE_DIR}/verification.env
+        required: false
     environment:
       <<: *environment
       MEDIACRAWLER_TASK_ROLE: worker

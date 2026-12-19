@@ -87,6 +87,10 @@ class TaskService:
 
     def configuration(self, request):
         cfg = request.model_dump(mode="json")
+        if "expected_fingerprint" in cfg:
+            for key in ("request_budget", "authorization_until", "comment_per_post", "comment_per_round", "savings_mode", "refresh_budget"):
+                if key not in request.model_fields_set:
+                    cfg.pop(key, None)
         cfg.pop("expected_fingerprint", None)
         cfg["targets"] = (
             cfg["targets"]
@@ -137,18 +141,22 @@ class TaskService:
 
     async def run_worker_loop(self):
         await self.repo.ensure_schema()
-        from tools.browser_environment import diagnose
+        from tools.browser_environment import browser_ready, diagnose
         record_health()
-        await self.repo.register_worker(self.worker_id, socket.gethostname(), os.getpid())
-        try:
-            environment = await asyncio.wait_for(diagnose(), 20)
-        except TimeoutError:
-            environment = {"error": "diagnostic_timeout", "checks": {"browser_start": False}}
-        await self.repo.register_worker(self.worker_id, socket.gethostname(), os.getpid(), environment)
-        record_health()
+        await self.repo.register_worker(self.worker_id, socket.gethostname(), os.getpid(),
+                                        {"checks": {"browser_start": False}, "error": "checking"})
+        recheck_at = 0
         while True:
             await self.repo.tick(self.worker_id, "worker")
             record_health()
+            if time.monotonic() >= recheck_at:
+                try:
+                    environment = await asyncio.wait_for(diagnose(), 20)
+                except Exception as exc:
+                    environment = {"error": type(exc).__name__, "checks": {"browser_start": False}}
+                await self.repo.update_worker_environment(self.worker_id, environment)
+                recheck_at = time.monotonic() + (3600 if browser_ready(environment) else 60)
+                record_health()
             shard = await self.repo.claim_shard(self.worker_id)
             if shard:
                 await self.execute(shard)
@@ -161,6 +169,7 @@ class TaskService:
         process = None
         reader = None
         diagnostic = []
+        code = None
         outcome, message = "interrupted", "Worker 已退出"
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -228,14 +237,26 @@ class TaskService:
                 ),
                 26: ("awaiting_login", "扫码窗口超时，请重新验证账号并在手机确认登录"),
                 27: ("awaiting_login", "平台未返回二维码，请在账号中心重新验证"),
-                28: ("failed", "小红书限制了当前账号或网络的访问，请检查平台提示，处理后点击重试"),
-                29: ("failed", "小红书要求安全验证（HTTP 461）。请在触发验证的小红书官方网页完成验证后点击重试"),
-                30: ("failed", "小红书要求安全验证（HTTP 471）。请在触发验证的小红书官方网页完成验证后点击重试"),
-                31: ("failed", "小红书限制了请求频率（HTTP 429），请稍后点击重试"),
+                28: ("failed", "平台限制了访问，请检查平台提示与账号风险记录"),
+                29: ("failed", "平台要求安全验证（HTTP 461），请检查账号风险记录"),
+                30: ("failed", "平台要求安全验证（HTTP 471），请检查账号风险记录"),
+                31: ("failed", "平台限制了请求频率（HTTP 429），请检查账号风险记录"),
                 32: ("paused", "验证会话已结束，任务已暂停并保留断点"),
                 33: ("paused", "平台限制请求频率，任务已暂停，请在账号中心检查后继续"),
                 34: ("paused", "账号连续限频，自动重试预算已用完，请稍后继续"),
                 35: ("failed", "新账号未能获取目标的会话访问信息，请使用该账号获取有效分享链接后更新未完成目标"),
+                36: ("service_wait", "平台暂时不可用，已按服务端要求延后执行"),
+                37: ("paused", "本轮请求预算已用完，请调整预算后继续或手动启动新一轮"),
+                38: ("paused", "请求超出任务授权范围或授权已到期，请核对账号及任务配置"),
+                39: ("failed", "平台返回异常业务结果，未提交当前分页断点，请核对原始响应"),
+                40: ("paused", "平台连续返回重复内容或分页游标未推进，已暂停并保留断点"),
+                41: ("risk_wait", "等待同一任务的风险事件处理完成"),
+                42: ("paused", "来源今日共享请求预算已用完，北京时间次日零点后可手动继续"),
+                43: ("failed", "原始响应归档失败，请检查存储后重试"),
+                44: ("failed", "平台网络或服务请求失败，已保留最后成功断点"),
+                45: ("paused", f"图片存储可用空间低于 {os.getenv('CRAWLER_MEDIA_MIN_FREE_GIB', '6')} GiB，清理空间后可继续"),
+                46: ("paused", "MinIO 图片上传或校验失败，请检查存储服务后继续，已保存图片进度"),
+                47: ("paused", "图片下载重试失败，已保存图片进度，请检查网络后继续"),
                 -15: ("interrupted", "子进程被终止"),
                 -9: ("interrupted", "子进程意外退出"),
             }.get(code, ("failed", "采集失败 " + (diagnostic[0] if diagnostic else f"退出码 {code}")))
@@ -255,7 +276,16 @@ class TaskService:
             from .browser_verification import socket_path
 
             socket_path(token).unlink(missing_ok=True)
-            await self.repo.finish(token, outcome, message)
+            error_code = {
+                21: "login_expired", 22: "proxy", 24: "profile_busy", 25: "access_check",
+                26: "login_timeout", 27: "login_unavailable", 28: "access_check", 29: "verification",
+                30: "verification", 31: "rate_limited", 32: "verification", 33: "rate_limited",
+                34: "rate_limited", 35: "target_unavailable", 36: "service_wait", 37: "task_budget",
+                38: "authorization", 39: "business_response", 40: "pagination_stalled",
+                41: "risk_wait", 42: "source_budget", 43: "archive", 44: "transport",
+                45: "media_disk", 46: "media_storage", 47: "media_fetch",
+            }.get(code, "worker" if message else None)
+            await self.repo.finish(token, outcome, message, error_code=error_code)
 
 
 _service = None

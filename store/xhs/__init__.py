@@ -165,6 +165,8 @@ async def update_xhs_note(note_item: Dict):
         "xsec_token": note_item.get("xsec_token"),  # xsec_token
     }
     utils.logger.info("[store.xhs.update_xhs_note] Saving note %s", note_id)
+    from database.lead_state import stamp
+    stamp(local_db_item, note_item)
     await XhsStoreFactory.create_store().store_content(local_db_item)
 
 

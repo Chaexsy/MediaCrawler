@@ -32,17 +32,18 @@ from playwright.async_api import (
 )
 
 import config
-from database import task_mapping as managed
+from database import task_mapping as managed, lead_state
 from base.base_crawler import AbstractCrawler
-from media_downloader import MediaDownloader
+from media_downloader import MediaDownloader, MediaType
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
 from tools import utils
+from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
 from . import media as douyin_media
-from .client import DouYinClient
+from .client import DouYinClient, SEARCH_PAGE_SIZE
 from .exception import DataFetchError
 from .field import SearchChannelType, SearchSortType, PublishTimeType
 from .help import parse_video_info_from_url, parse_creator_info_from_url
@@ -80,7 +81,7 @@ class DouYinCrawler(AbstractCrawler):
 
             self.context_page = await self.browser_context.new_page()
             self.user_agent = await self.context_page.evaluate("() => navigator.userAgent")
-            await self.context_page.goto(self.index_url)
+            await guarded_navigation(self.context_page, self.index_url, "dy")
 
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
             if not await self.dy_client.pong(browser_context=self.browser_context):
@@ -101,6 +102,7 @@ class DouYinCrawler(AbstractCrawler):
                     raise managed.BoundaryExit('awaiting_login')
             if await managed.login_state(True):
                 return
+            await managed.pending_images(self._get_media_downloader)
 
             crawler_type_var.set(config.CRAWLER_TYPE)
             if config.CRAWLER_TYPE == "search":
@@ -113,11 +115,14 @@ class DouYinCrawler(AbstractCrawler):
                 # Get the information and comments of the specified creator
                 await self.get_creators_and_videos()
 
+            if managed.active() and config.CRAWLER_TYPE in ("search", "creator"):
+                await managed.refresh_existing("dy", self.dy_client.get_video_by_id, douyin_store.update_douyin_aweme)
+
             utils.logger.info("[DouYinCrawler.start] Douyin Crawler finished ...")
 
     async def search(self) -> None:
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
-        dy_limit_count = 10  # douyin limit page fixed value
+        dy_limit_count = SEARCH_PAGE_SIZE
         if not managed.active() and config.CRAWLER_MAX_NOTES_COUNT < dy_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = dy_limit_count
         start_page = config.START_PAGE  # start page number
@@ -130,6 +135,7 @@ class DouYinCrawler(AbstractCrawler):
             if state.get('done'): continue
             dy_search_id = state.get('search_id','')
             offset = state.get('offset',(start_page-1)*dy_limit_count)
+            progress = managed.PageProgress(offset)
             while managed.active() or (page - start_page + 1) * dy_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
@@ -145,8 +151,13 @@ class DouYinCrawler(AbstractCrawler):
                         publish_time=PublishTimeType(config.PUBLISH_TIME_TYPE),
                         search_id=dy_search_id,
                     )
-                    if posts_res.get("data") is None or posts_res.get("data") == []:
-                        utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,{posts_res.get('data')}`")
+                    if (not isinstance(posts_res, dict) or str(posts_res.get("status_code")) != "0"
+                            or not isinstance(posts_res.get("data"), list)):
+                        raise DataFetchError("抖音搜索返回异常业务码或缺少结果列表")
+                    if not posts_res["data"]:
+                        if posts_res.get("has_more") in (1, "1"):
+                            raise DataFetchError("搜索结果为空但仍标记有下一页")
+                        await managed.checkpoint("search", page=page, offset=offset, done=True)
                         break
                 except DataFetchError:
                     if managed.active():
@@ -155,28 +166,32 @@ class DouYinCrawler(AbstractCrawler):
                     break
 
                 page += 1
-                if "data" not in posts_res:
-                    utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed，账号也许被风控了。")
-                    break
                 dy_search_id = posts_res.get("extra", {}).get("logid", "")
                 metrics = managed.begin_page()
-                page_aweme_list = []
+                page_items = []
                 for post_item in posts_res.get("data"):
-                    try:
-                        aweme_info: Dict = (post_item.get("aweme_info") or post_item.get("aweme_mix_info", {}).get("mix_items")[0])
-                    except TypeError:
+                    mix_items = (post_item.get("aweme_mix_info") or {}).get("mix_items")
+                    aweme_info = post_item.get("aweme_info") or (mix_items[0] if mix_items else None)
+                    if not aweme_info or not aweme_info.get("aweme_id"):
                         managed.count_page("unavailable")
                         continue
-                    aweme_list.append(aweme_info.get("aweme_id", ""))
-                    page_aweme_list.append(aweme_info.get("aweme_id", ""))
+                    page_items.append(aweme_info)
+                page_aweme_list = [item["aweme_id"] for item in page_items]
+                more = posts_res.get("has_more") not in (0, "0", False)
+                next_cursor = posts_res.get("cursor")
+                if more and next_cursor in (None, "") and managed.active():
+                    raise managed.BoundaryExit("pagination_stalled")
+                offset = int(next_cursor) if next_cursor not in (None, "") else offset + dy_limit_count
+                progress.check(page_aweme_list, cursor=offset, more=more)
+                aweme_list.extend(page_aweme_list)
+                for aweme_info in page_items:
                     await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
                     await self.download_media(aweme_item=aweme_info)
                 
                 # Batch get note comments for the current page
                 await self.batch_get_note_comments(page_aweme_list)
 
-                done = await managed.full('content') or posts_res.get('has_more') == 0
-                offset = int(posts_res.get('cursor') or (page-1)*dy_limit_count)
+                done = await managed.full('content') or not more
                 await managed.checkpoint('search', page=page, offset=offset, search_id=dy_search_id, done=done, completed_page=page-1, metrics=metrics)
                 if done:
                     break
@@ -208,6 +223,8 @@ class DouYinCrawler(AbstractCrawler):
                 aweme_id_list.append(video_info.aweme_id)
                 utils.logger.info(f"[DouYinCrawler.get_specified_awemes] Parsed aweme ID: {video_info.aweme_id} from {video_url}")
             except ValueError as e:
+                if managed.active():
+                    raise DataFetchError("抖音目标链接无效") from e
                 utils.logger.error(f"[DouYinCrawler.get_specified_awemes] Failed to parse video URL: {e}")
                 continue
 
@@ -225,6 +242,10 @@ class DouYinCrawler(AbstractCrawler):
         async with semaphore:
             try:
                 result = await self.dy_client.get_video_by_id(aweme_id)
+                if managed.active() and (not result or str(result.get("aweme_id")) != str(aweme_id)):
+                    raise DataFetchError("详情未返回目标作品")
+                if managed.active():
+                    result["_observation"] = lead_state.latest.get()
                 # Sleep after fetching aweme detail
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                 utils.logger.info(f"[DouYinCrawler.get_aweme_detail] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after fetching aweme {aweme_id}")
@@ -235,6 +256,8 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.error(f"[DouYinCrawler.get_aweme_detail] Get aweme detail error: {ex}")
                 return None
             except KeyError as ex:
+                if managed.active():
+                    raise DataFetchError("作品详情缺少必要字段") from ex
                 utils.logger.error(f"[DouYinCrawler.get_aweme_detail] have not fund note detail aweme_id:{aweme_id}, err: {ex}")
                 return None
 
@@ -251,8 +274,13 @@ class DouYinCrawler(AbstractCrawler):
         for aweme_id in aweme_list:
             task = asyncio.create_task(self.get_comments(aweme_id, semaphore), name=aweme_id)
             task_list.append(task)
-        if len(task_list) > 0:
-            await asyncio.wait(task_list)
+        try:
+            await asyncio.gather(*task_list)
+        except BaseException:
+            for task in task_list:
+                task.cancel()
+            await asyncio.gather(*task_list, return_exceptions=True)
+            raise
 
     async def get_comments(self, aweme_id: str, semaphore: asyncio.Semaphore) -> None:
         async with semaphore:
@@ -289,6 +317,8 @@ class DouYinCrawler(AbstractCrawler):
                 user_id = creator_info_parsed.sec_user_id
                 utils.logger.info(f"[DouYinCrawler.get_creators_and_videos] Parsed sec_user_id: {user_id} from {creator_url}")
             except ValueError as e:
+                if managed.active():
+                    raise DataFetchError("抖音作者链接无效") from e
                 utils.logger.error(f"[DouYinCrawler.get_creators_and_videos] Failed to parse creator URL: {e}")
                 continue
 
@@ -308,6 +338,24 @@ class DouYinCrawler(AbstractCrawler):
         Concurrently obtain the specified post list and save the data
         """
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+        if managed.active():
+            ids = list(dict.fromkeys(str(item["aweme_id"]) for item in video_list if item.get("aweme_id")))
+            withdrawn = {str(item.get("aweme_id")) for item in video_list if lead_state.explicit_withdrawal(item)}
+            observation = lead_state.latest.get()
+            history = await managed.detail_history(ids)
+            for identity in ids:
+                if identity in withdrawn:
+                    await managed.save("dy", {"aweme_id": identity, "withdrawn": True, "_observation": observation})
+                    continue
+                if await managed.full("content"):
+                    continue
+                if await managed.skip_detail("dy", history, identity):
+                    continue
+                detail = await self.get_aweme_detail(identity, semaphore)
+                await douyin_store.update_douyin_aweme(aweme_item=detail)
+                await self.download_media(aweme_item=detail)
+            await self.batch_get_note_comments(ids)
+            return
         task_list = [self.get_aweme_detail(post_item.get("aweme_id"), semaphore) for post_item in video_list]
 
         note_details = await asyncio.gather(*task_list)
@@ -315,9 +363,6 @@ class DouYinCrawler(AbstractCrawler):
             if aweme_item is not None:
                 await douyin_store.update_douyin_aweme(aweme_item=aweme_item)
                 await self.download_media(aweme_item=aweme_item)
-
-        if managed.active():
-            await self.batch_get_note_comments([n['aweme_id'] for n in note_details if n])
 
     async def create_douyin_client(self, httpx_proxy: Optional[str]) -> DouYinClient:
         """Create douyin client"""
@@ -359,17 +404,17 @@ class DouYinCrawler(AbstractCrawler):
         utils.logger.info("[DouYinCrawler.close] Browser context closed ...")
 
     async def download_media(self, aweme_item: Dict) -> None:
-        """下载抖音作品的媒体资源（图集图片，或视频 + 封面）
+        """下载静态图片或视频预览图。
 
         Args:
             aweme_item (Dict): 抖音作品详情
         """
         if not config.ENABLE_GET_MEDIA:
             return
-        if managed.active() and not await managed.admitted(aweme_item.get("aweme_id")):
-            return
+        if managed.active():
+            return await managed.pending_images(self._get_media_downloader)
         try:
-            items = douyin_media.build_media_items(aweme_item)
+            items = [i for i in douyin_media.build_media_items(aweme_item) if i.media_type == MediaType.IMAGE]
             if items:
                 await self._get_media_downloader().download_all(items)
         except Exception as exc:
@@ -383,6 +428,7 @@ class DouYinCrawler(AbstractCrawler):
         if self._media_downloader is None:
             self._media_downloader = MediaDownloader(
                 platform="dy",
+                request_guard=self.dy_client.request_guard if managed.active() else None,
                 proxy=getattr(self.dy_client, "proxy", None),
                 extra_headers=self._media_headers(),
             )

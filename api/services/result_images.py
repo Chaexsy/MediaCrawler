@@ -1,6 +1,7 @@
 """Preview stored images, preferring downloaded copies over expiring CDN links."""
 
 import json
+import asyncio
 import re
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -8,6 +9,7 @@ from sqlalchemy import select
 
 from api.services.task_results import RESULT_TABLES
 from database import task_models as m
+from . import media_store
 
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 
@@ -43,6 +45,11 @@ async def images(repo, platform, record_id, kind):
         row = await db.get(model, record_id)
         if not row:
             raise KeyError(record_id)
+        if getattr(row, "withdrawn", False):
+            return {"images": []}
+        if kind == "content" and getattr(row, "media_status", None):
+            return {"images": [dict(index=index, source="minio", url=f"/api/data/records/{platform}/{record_id}/images/{index}")
+                               for index, _ in enumerate(media_store.object_keys(row))]}
         urls = image_urls(
             getattr(row, "pictures" if kind == "comments" else "image_list", None)
         )
@@ -115,3 +122,15 @@ async def images(repo, platform, record_id, kind):
         except ValueError:
             continue
     return {"images": sorted(result, key=lambda item: str(item["index"]).zfill(8))}
+
+
+async def stored_image(repo, platform, record_id, index):
+    async with repo.sessions() as db:
+        row = await db.get(RESULT_TABLES[platform][0], record_id)
+        keys = media_store.object_keys(row) if row and not row.withdrawn else []
+        if not 0 <= index < len(keys):
+            raise KeyError(record_id)
+    try:
+        return await asyncio.to_thread(media_store.read_image, platform, keys[index])
+    except media_store.STORAGE_ERRORS:
+        raise KeyError(record_id) from None

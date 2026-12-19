@@ -31,6 +31,130 @@ async def records(repo):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [("observe", 41), ("apply", 16)])
+async def test_xhs_same_page_cost_replay_with_encrypted_archive(repo, monkeypatch, mode, expected):
+    """Seven first hits exist. Only the final two notes need a place from a share page."""
+    import config
+    from api.services.collection_diagnostics import task_usage
+    from database.models import XhsNote
+    from media_platform.xhs import client as module, core
+
+    ids = [f"{number:024x}" for number in range(1, 21)]
+    task = await draft(repo, targets=["先前记录", "重叠词"], savings_mode=mode, enable_comments=False)
+    tid = task["task_id"]
+    await repo.action(tid, "start")
+    previous = await repo.claim_shard("first")
+    monkeypatch.setenv("MEDIACRAWLER_LEASE", previous["lease_token"])
+    for identity in ids[:7]:
+        await task_mapping.save("xhs", {"note_id": identity, "location": "西湖公园", "source_keyword": "先前记录"})
+    await repo.finish(previous["lease_token"], "completed")
+    claim = await repo.claim_shard("second")
+    monkeypatch.setenv("MEDIACRAWLER_LEASE", claim["lease_token"])
+    raw_archive.collection_context.set(dict(task_id=tid, shard_id=claim["shard_id"], account_id=claim["account_id"], run_number=1))
+    for key, value in dict(KEYWORDS="重叠词", START_PAGE=1, SAVE_DATA_OPTION="sqlite", SORT_TYPE="general",
+                           CRAWLER_TYPE="search", CRAWLER_MAX_SLEEP_SEC=0, XHS_INTERNATIONAL=False,
+                           ENABLE_GET_COMMENTS=False, ENABLE_GET_MEDIA=False).items():
+        monkeypatch.setattr(config, key, value)
+
+    def respond(request):
+        if request.url.path.endswith("/search/notes"):
+            data = {"items": [{"id": key} for key in ids], "has_more": False}
+        else:
+            assert request.url.path.endswith("/feed")
+            key = json.loads(request.content)["source_note_id"]
+            card = {"note_id": key, "desc": "发现线索", "type": "normal"}
+            if key in ids[:-2]:
+                card["location"] = "西湖公园"
+            data = {"items": [{"note_card": card}]}
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    async def share(url, **kwargs):
+        key = url.rsplit("/", 1)[-1]
+        note = {"noteId": key, "ipLocation": "浙江", "poi": {"name": "西湖公园"}}
+        payload = {"noteData": {"data": {"noteData": note}}}
+        html = "<script>window.__INITIAL_STATE__=" + json.dumps(payload) + "</script>"
+        return SimpleNamespace(status=200, headers={"content-type": "text/html"}, headers_array=[], url=url,
+                               body=AsyncMock(return_value=html.encode()), text=AsyncMock(return_value=html), dispose=AsyncMock())
+
+    monkeypatch.setattr(module, "make_async_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    crawler = core.XiaoHongShuCrawler()
+    page = SimpleNamespace(request=SimpleNamespace(get=share))
+    crawler.xhs_client = module.XiaoHongShuClient(headers={}, cookie_dict={}, playwright_page=page)
+    crawler.xhs_client._pre_headers = AsyncMock(return_value={})
+    await crawler.search()
+    rows = await records(repo)
+    state = await repo.get_task(tid)
+    assert state["requests_used"] == len(rows) == expected
+    assert all(row.shard_id == claim["shard_id"] and raw_archive.read_archive(row)[1] for row in rows)
+    assert [s["stored_content_count"] for s in state["shards"]] == [7, 13]
+    async with repo.sessions() as db:
+        notes = list(await db.scalars(select(XhsNote)))
+    assert len(notes) == 20 and all(note.location == "西湖公园" for note in notes)
+    assert all(note.source_keyword == "先前记录" for note in notes if note.note_id in ids[:7])
+    usage = {row["purpose"]: row for row in (await task_usage(repo, tid, 1))["items"]}
+    assert usage["metadata"]["new_place"] == 2
+    assert usage["metadata"]["attempts"] == (2 if mode == "apply" else 20)
+    assert sum(row["responses"] for row in usage.values()) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [("observe", 21), ("apply", 9)])
+async def test_cross_task_search_compares_same_twenty_candidates(repo, monkeypatch, mode, expected):
+    """Twelve overlapping posts, eight new posts. All cards have an explicit location."""
+    import config
+    from database.models import XhsNote
+    from api.services.lead_review import keyword_yield
+    from media_platform.xhs import client as module, core
+
+    ids = [f"{i:024x}" for i in range(1, 21)]
+    for key, value in dict(START_PAGE=1, SAVE_DATA_OPTION="sqlite", SORT_TYPE="general", CRAWLER_TYPE="search",
+                           CRAWLER_MAX_SLEEP_SEC=0, XHS_INTERNATIONAL=False, ENABLE_GET_COMMENTS=False,
+                           ENABLE_GET_MEDIA=False).items():
+        monkeypatch.setattr(config, key, value)
+
+    def respond(request):
+        if request.url.path.endswith("/search/notes"):
+            keys = ids[:12] if config.KEYWORDS == "捡到" else ids
+            data = {"items": [{"id": key} for key in keys], "has_more": False}
+        else:
+            assert request.url.path.endswith("/feed")
+            key = json.loads(request.content)["source_note_id"]
+            card = {"note_id": key, "type": "normal", "desc": "公园里捡到小鸟，正在暂养", "location": "西湖公园", "ip_location": "浙江"}
+            data = {"items": [{"note_card": card}]}
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    monkeypatch.setattr(module, "make_async_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    accounts = []
+    for keyword, count, attempts in (("捡到", 12, 13), ("暂养", 20, expected)):
+        monkeypatch.setattr(config, "KEYWORDS", keyword)
+        task = await draft(repo, targets=[keyword], account_ids=accounts, savings_mode=mode, enable_comments=False)
+        accounts = task["account_ids"]
+        tid = task["task_id"]
+        await repo.action(tid, "start")
+        claim = await repo.claim_shard("replay")
+        monkeypatch.setenv("MEDIACRAWLER_LEASE", claim["lease_token"])
+        raw_archive.collection_context.set(dict(task_id=tid, shard_id=claim["shard_id"], account_id=accounts[0], run_number=1))
+        crawler = core.XiaoHongShuCrawler()
+        crawler.xhs_client = module.XiaoHongShuClient(headers={}, cookie_dict={}, playwright_page=SimpleNamespace())
+        crawler.xhs_client._pre_headers = AsyncMock(return_value={})
+        await crawler.search()
+        await repo.finish(claim["lease_token"], "completed")
+        state = await repo.get_task(tid)
+        assert state["content_count"] == state["stored_content_count"] == count
+        assert state["requests_used"] == attempts == sum(row.task_id == tid for row in await records(repo))
+    stats, = (await keyword_yield(repo, tid))["items"]
+    assert stats["reused"] == (12 if mode == "apply" else 0)
+    async with repo.sessions() as db:
+        rows = list(await db.scalars(select(XhsNote)))
+        assert len(rows) == 20 and {n.note_id for n in rows} == set(ids)
+        assert all(n.content_version == 1 and n.location == "西湖公园" for n in rows)
+        for row in rows:
+            raw = await db.get(RawResponse, row.last_response_id)
+            assert raw.keyword == ("捡到" if mode == "apply" and row.note_id in ids[:12] else "暂养")
+            assert raw_archive.read_archive(raw)[1]
+
+
+@pytest.mark.asyncio
 async def test_full_bytes_all_fields_versions_and_encrypted_files(repo):
     body = b'{"nested":{"future":[1,null,true]},"nickname":"full","user_id":"public-id"}\xff\x00'
     ids = await asyncio.gather(*(raw_archive.capture("xhs", "GET", "https://example.test/detail?token=private", value,

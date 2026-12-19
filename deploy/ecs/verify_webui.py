@@ -40,6 +40,13 @@ def verify(directory, origin):
         return expected
 
     page = check('index.html', '/')
+    if (Path(directory) / 'verify.html').is_file():
+        mobile = Assets()
+        mobile.feed(check('verify.html', '/verify').decode('utf-8'))
+        if not mobile.modules or any(not path.startswith('verify/assets/') for path in mobile.paths):
+            raise RuntimeError('Mobile verification requires its own asset paths')
+        for path in sorted(mobile.paths):
+            check(path.removeprefix('verify/'), '/' + path)
     assets = Assets()
     assets.feed(page.decode('utf-8'))
     if not assets.modules:

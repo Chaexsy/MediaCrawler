@@ -6,7 +6,7 @@ import { errorText } from './TaskForm'
 
 interface ImageItem {
   url: string
-  source: 'local' | 'remote'
+  source: 'local' | 'remote' | 'minio'
 }
 
 function Thumbnail({ image, index }: { image: ImageItem; index: number }) {
@@ -35,7 +35,7 @@ function Thumbnail({ image, index }: { image: ImageItem; index: number }) {
         </a>
       )}
       <figcaption>
-        图片 {index + 1} · {image.source === 'local' ? '已保存' : '平台图片'}
+        图片 {index + 1} · {image.source === 'minio' ? 'MinIO' : image.source === 'local' ? '已保存' : '平台图片'}
         {failed && (
           <a href={image.url} target="_blank" rel="noopener noreferrer">
             打开链接

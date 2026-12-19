@@ -22,6 +22,16 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o IdentitiesOnly=y
 
 CLI 使用同一留存链路，默认目录为 `data/raw_responses`，可用 `MEDIACRAWLER_RAW_DIR` 指定目录。CLI 的归档索引使用任务仓库配置，默认本地 SQLite，配置运行时密钥后启用加密，未配置密钥时以仅属主可读写的压缩文件保存。原始归档持续保留，任务及结构化结果清理后仍可从平台的「全部数据」范围查看。归档和索引均需纳入常规备份。
 
+激活前按日期预复制原始响应，停服后补齐增量并核对 MySQL 归档路径。`raw-backup.txt` 指向包含数据库和浏览器备份校验值的快照清单。默认目录是 `backups/raw-store`，`MEDIACRAWLER_RAW_BACKUP_DIR` 可指定已挂载的异机备份目录。保留完整的 `objects` 目录、清单、同一批数据库与浏览器备份及对应的运行时密钥。快照共享不可变文件，单份清单不能独立恢复。
+
+在发布目录执行以下命令可全量复核文件哈希并恢复到新的空白路径。`manifest` 也可指定旁边有 `.sha256` 的旧版 `.tar.gz` 文件。恢复演练使用隔离数据库，在恢复副本上验证解密及 `python -m database.raw_archive --reindex`。
+
+```bash
+manifest=$(cat raw-backup.txt)
+python3 source/deploy/ecs/raw_backup.py verify "$manifest"
+python3 source/deploy/ecs/raw_backup.py restore "$manifest" /tmp/birdie-restore/raw_responses
+```
+
 ## 后台任务与查询配置
 
 「任务管理」提供任务名称搜索、平台和状态筛选。点击任务名称或「管理」打开详情，操作启停、恢复、查看二维码和实时日志。点击列表的「数据」进入该任务的内容与评论，可预览全部字段并导出 CSV 或 JSON。
@@ -72,6 +82,22 @@ Scheduler 每 5 秒检查到期且已完成的任务，原子加入下一轮队�
 搜索、详情、评论和登录检查经过账号请求锁，最低间隔 5 秒。幂等读取的连接失败及 HTTP 502、503、504 最多重试两次，等待 5 秒和 15 秒。HTTP 429 保存等待期限并暂停，需要用户确认后继续。账号限制、登录失效、安全验证和含义不明确的访问错误使用独立风险状态，账号中心提供异常记录、限制登记和处理确认。
 
 遇到安全验证时保留原浏览器和分片。已返回的同域官方验证地址可在人工面板中打开。用户操作后检查被拦截的原请求，业务响应有效后恢复原流程。收起面板保留会话及原截止时间。人工等待上限为 10 分钟，超时保存断点并释放 Worker。验证事件和原始响应关联账号及任务，风险状态独立于登录状态。
+
+### 钉钉「家人」群与手机验证
+
+Worker 在人工验证窗口就绪时向「家人」群的加签机器人发送一次通知。发布时在 ECS 的 `shared/verification.env` 配置以下三项，文件权限设为 `0600`，由 Compose 注入两个 Worker。群归属由群内机器人 Webhook 决定。
+
+| 变量 | 取值 |
+|---|---|
+| `MEDIACRAWLER_DINGTALK_FAMILY_WEBHOOK` | 「家人」群机器人设置中的完整 Webhook 地址 |
+| `MEDIACRAWLER_DINGTALK_FAMILY_SECRET` | 同一机器人的加签密钥 |
+| `MEDIACRAWLER_VERIFICATION_ORIGIN` | 手机可访问的源地址。当前公网入口使用 `https://birdie.chenenlabs.com`，由 Worker 拼接 `/verify` 和短期凭证 |
+
+手机点击通知里的「打开安全验证」即可操作原浏览器。其他设备正在控制时可点「在此窗口接管」。放大后可切换「移动画面」调整位置，再点「返回操作」。完成后点「检查并继续」。链接沿用原会话截止时间，任务暂停、会话替换或复核成功后控制权限结束。页面导航或图片请求只有受限状态、没有交互会话时，通知提供只读的「查看验证状态」。通知结果可查任务日志，缺少 Webhook 时关闭推送。
+
+公网 HTTPS 入口复用 Birdie 业务 API 的 `app/verification_gateway.py`。网关只接收来自 `CRAWLER_VERIFICATION_PROXY_IP` 的 HTTPS 转发，校验 Host 及交互请求的 Origin。公网 Nginx 需传递 Host、Origin、Authorization、`X-Forwarded-Proto: https` 和 WebSocket Upgrade。将该变量设为空并重建 Birdie API 可关闭入口。
+
+网关通过 `birdie-internal` 连接 `birdie-return-home-crawler-api-1:8080`，只转发 `GET /verify`、页面声明的 `GET /verify/assets/` 资源、`POST /api/verification/mobile`、`POST /api/verification/mobile/control` 和 `WSS /api/verification/mobile/frames`。裸地址只显示打开方式。完整链接中的 `#` 片段包含短期操作权限，HTTP 使用 Bearer，WebSocket 在首条消息提交凭证。只在群内打开完整链接。
 
 任务列表和详情提供「暂停并切换账号」。全部分片退出后可选择同平台空闲账号。专用切换接口校验配置指纹、检查点版本和幂等请求编号，更新未完成分片并保持暂停。已完成分片、任务轮次、时间基准、已有数据及首次采集账号保留。未完成分页从配置起始页重扫，任务映射负责去重。任务关联的待处理风险需独立确认。
 

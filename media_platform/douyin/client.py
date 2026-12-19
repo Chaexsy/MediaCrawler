@@ -29,7 +29,6 @@ from playwright.async_api import BrowserContext
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from database import task_mapping as managed
-from database import raw_archive
 from tools import utils
 from tools.httpx_util import make_async_client
 from tools.request_guard import RequestGuard
@@ -41,6 +40,35 @@ if TYPE_CHECKING:
 from .exception import *
 from .field import *
 from .help import *
+
+SEARCH_PAGE_SIZE = 15
+
+
+def validate_business_result(url, params, payload):
+    """Validate the requested operation before it can confirm recovery or advance a page."""
+    if not isinstance(payload, dict) or str(payload.get("status_code")) != "0":
+        raise DataFetchError("抖音返回未知业务错误")
+    path = urllib.parse.urlsplit(url).path.rstrip("/")
+    if path.endswith("/aweme/detail"):
+        item = payload.get("aweme_detail")
+        if not isinstance(item, dict) or not item.get("aweme_id") or str(item["aweme_id"]) != str(params.get("aweme_id")):
+            raise DataFetchError("详情未返回目标作品")
+    elif path.endswith("/user/profile/other"):
+        user = payload.get("user")
+        if not isinstance(user, dict) or not user or user.get("sec_uid") != params.get("sec_user_id"):
+            raise DataFetchError("作者信息与目标不匹配")
+    else:
+        field = {
+            "general/search/single": "data",
+            "comment/list": "comments",
+            "comment/list/reply": "comments",
+            "aweme/post": "aweme_list",
+        }.get(path.partition("/web/")[2])
+        if field and not isinstance(payload.get(field), list):
+            raise DataFetchError("抖音响应缺少当前操作的结果列表")
+        if field and not payload[field] and payload.get("has_more") in (1, "1"):
+            raise DataFetchError("结果为空但平台仍标记有下一页")
+
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
@@ -142,9 +170,14 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             if response.text == "" or response.text == "blocked":
                 utils.logger.error(f"request params incrr, response.text: {response.text}")
                 raise Exception("account blocked")
-            return response.json()
+            payload = response.json()
         except Exception as e:
             raise DataFetchError("平台响应无法解析") from e
+        if managed.active():
+            validate_business_result(url, kwargs.get("params") or {}, payload)
+        elif not isinstance(payload, dict) or str(payload.get("status_code", 0)) != "0":
+            raise DataFetchError("抖音返回未知业务错误")
+        return payload
 
     async def get(self, uri: str, params: Optional[Dict] = None, headers: Optional[Dict] = None):
         """
@@ -206,7 +239,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             'is_filter_search': '0',
             'from_group_id': '7378810571505847586',
             'offset': offset,
-            'count': '15',
+            'count': str(SEARCH_PAGE_SIZE),
             'need_filter_settings': '1',
             'list_type': 'multi',
             'search_id': search_id,
@@ -295,15 +328,22 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         comments_has_more = 1
         state = await managed.progress("comments",aweme_id)
         comments_has_more = not state.get("done")
-        if managed.active() and (await managed.full("comment") or not await managed.admitted(aweme_id)): return []
+        if managed.active() and (await managed.full("comment", aweme_id) or not await managed.admitted(aweme_id)): return []
         comments_cursor = state.get("cursor",0)
+        progress = managed.PageProgress(comments_cursor)
         while comments_has_more and len(result) < max_count:
             comments_res = await self.get_aweme_comments(aweme_id, comments_cursor)
-            comments_has_more = comments_res.get("has_more", 0)
+            if managed.active() and "comments" not in comments_res:
+                raise DataFetchError("评论响应缺少列表")
+            comments_has_more = comments_res.get("has_more") in (1, "1")
             comments_cursor = comments_res.get("cursor", 0)
-            comments = comments_res.get("comments", [])
+            comments = comments_res.get("comments") or []
+            progress.check((item.get("cid") for item in comments), cursor=comments_cursor, more=comments_has_more)
             if not comments:
-                continue
+                if comments_has_more:
+                    raise DataFetchError("评论为空但平台仍标记有下一页")
+                await managed.checkpoint("comments", aweme_id, cursor=comments_cursor, done=True)
+                break
             if len(result) + len(comments) > max_count:
                 comments = comments[:max_count - len(result)]
             result.extend(comments)
@@ -313,35 +353,41 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             await asyncio.sleep(crawl_interval)
             if not is_fetch_sub_comments:
                 await managed.checkpoint("comments",aweme_id,cursor=comments_cursor,done=not comments_has_more)
-                if await managed.full("comment"): break
+                if await managed.full("comment", aweme_id): break
                 continue
             # Get secondary reviews
             for comment in comments:
                 reply_comment_total = comment.get("reply_comment_total")
 
-                if reply_comment_total > 0:
+                if reply_comment_total and reply_comment_total > 0:
                     comment_id = comment.get("cid")
                     sub_comments_has_more = 1
                     state = await managed.progress("replies",comment_id)
                     sub_comments_has_more = not state.get("done")
                     sub_comments_cursor = state.get("cursor",0)
-
-                    while sub_comments_has_more:
+                    replies = managed.PageProgress(sub_comments_cursor)
+                    while sub_comments_has_more and not await managed.full("comment", aweme_id):
                         sub_comments_res = await self.get_sub_comments(aweme_id, comment_id, sub_comments_cursor)
-                        sub_comments_has_more = sub_comments_res.get("has_more", 0)
+                        if managed.active() and "comments" not in sub_comments_res:
+                            raise DataFetchError("回复响应缺少列表")
+                        sub_comments_has_more = sub_comments_res.get("has_more") in (1, "1")
                         sub_comments_cursor = sub_comments_res.get("cursor", 0)
-                        sub_comments = sub_comments_res.get("comments", [])
+                        sub_comments = sub_comments_res.get("comments") or []
+                        replies.check((item.get("cid") for item in sub_comments), cursor=sub_comments_cursor, more=sub_comments_has_more)
 
                         if not sub_comments:
-                            continue
+                            if sub_comments_has_more:
+                                raise DataFetchError("回复为空但平台仍标记有下一页")
+                            await managed.checkpoint("replies", comment_id, cursor=sub_comments_cursor, done=True)
+                            break
                         result.extend(sub_comments)
                         if callback:  # If there is a callback function, execute the callback function
                             await callback(aweme_id, sub_comments)
                         await managed.checkpoint("replies",comment_id,cursor=sub_comments_cursor,done=not sub_comments_has_more)
-                        if await managed.full("comment"): break
+                        if await managed.full("comment", aweme_id): break
                         await asyncio.sleep(crawl_interval)
             await managed.checkpoint("comments",aweme_id,cursor=comments_cursor,done=not comments_has_more)
-            if await managed.full("comment"): break
+            if await managed.full("comment", aweme_id): break
         return result
 
     async def get_user_info(self, sec_user_id: str):
@@ -369,12 +415,16 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         state = await managed.progress("creator")
         posts_has_more = int(not state.get("done"))
         max_cursor = state.get("cursor", "")
+        progress = managed.PageProgress(max_cursor)
         result = []
         while posts_has_more == 1:
             aweme_post_res = await self.get_user_aweme_posts(sec_user_id, max_cursor)
-            posts_has_more = aweme_post_res.get("has_more", 0)
+            if managed.active() and "aweme_list" not in aweme_post_res:
+                raise DataFetchError("作者响应缺少作品列表")
+            posts_has_more = aweme_post_res.get("has_more") in (1, "1")
             max_cursor = aweme_post_res.get("max_cursor")
             aweme_list = aweme_post_res.get("aweme_list") if aweme_post_res.get("aweme_list") else []
+            progress.check((item.get("aweme_id") for item in aweme_list), cursor=max_cursor, more=posts_has_more)
             utils.logger.info(f"[DouYinClient.get_all_user_aweme_posts] get sec_user_id:{sec_user_id} video len : {len(aweme_list)}")
             metrics = managed.begin_page()
             if callback:
@@ -392,20 +442,18 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         Returns:
             重定向后的完整URL
         """
-        async with make_async_client(proxy=self.proxy, follow_redirects=False) as client:
-            try:
-                utils.logger.info(f"[DouYinClient.resolve_short_url] Resolving short URL: {short_url}")
-                response = await client.get(short_url, timeout=10)
-                await raw_archive.capture_http("dy", "GET", short_url, response)
+        async def operation():
+            response = await self.request_guard.send(self, "dy", "GET", short_url,
+                                                     client_factory=make_async_client, follow_redirects=False)
+            await self.request_guard.classify(response, allow_redirect=True)
+            location = response.headers.get("location")
+            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+                raise DataFetchError("短链接未返回有效目标")
+            return location
 
-                # Short links usually return a 302 redirect
-                if response.status_code in [301, 302, 303, 307, 308]:
-                    redirect_url = response.headers.get("Location", "")
-                    utils.logger.info(f"[DouYinClient.resolve_short_url] Resolved to: {redirect_url}")
-                    return redirect_url
-                else:
-                    utils.logger.warning(f"[DouYinClient.resolve_short_url] Unexpected status code: {response.status_code}")
-                    return ""
-            except Exception as e:
-                utils.logger.error(f"[DouYinClient.resolve_short_url] Failed to resolve short URL: {e}")
-                return ""
+        try:
+            return await self.request_guard.run(operation, self)
+        except Exception:
+            if managed.active():
+                raise
+            return ""

@@ -27,17 +27,16 @@ import copy
 import json
 import re
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Union
-from urllib.parse import parse_qs, unquote, urlencode
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import httpx
 from httpx import Response
 from playwright.async_api import BrowserContext, Page
 from tools.httpx_util import make_async_client
-from tools.request_guard import RequestGuard
+from tools.request_guard import RequestGuard, manual_confirmation
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 import config
-from database import raw_archive
 from database import task_mapping as managed
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
@@ -96,13 +95,31 @@ class WeiboClient(ProxyRefreshMixin):
             # issue: #771 Search API returns error 432, retry multiple times + update h5 cookies
             raise DataFetchError(f"get response code error: {response.status_code}")
 
+        if not isinstance(data, dict):
+            raise DataFetchError("微博响应缺少业务状态")
         ok_code = data.get("ok")
         if ok_code == 0:  # response error
             raise DataFetchError(data.get("msg", "response error"))
         elif ok_code != 1:  # unknown error
             raise DataFetchError(data.get("msg", "unknown error"))
-        else:  # response right
-            return data.get("data", {})
+        result = data.get("data", {})
+        if managed.active() or manual_confirmation.get():
+            endpoint = urlsplit(url)
+            query = parse_qs(endpoint.query, keep_blank_values=True)
+            if not isinstance(result, dict):
+                raise DataFetchError("原请求缺少业务数据")
+            if endpoint.path == "/api/config":
+                if not isinstance(result.get("login"), bool) or (manual_confirmation.get() and not result["login"]):
+                    raise DataFetchError("账号登录状态尚未确认")
+            if endpoint.path == "/comments/hotflow" and not isinstance(result.get("data"), list):
+                raise DataFetchError("原请求未返回评论列表")
+            if endpoint.path == "/api/container/getIndex":
+                if "value" in query and "since_id" not in query:
+                    if str((result.get("userInfo") or {}).get("id")) != query["value"][0]:
+                        raise DataFetchError("原请求未返回目标作者")
+                elif not isinstance(result.get("cards"), list):
+                    raise DataFetchError("原请求未返回微博列表")
+        return result
 
     async def get(self, uri: str, params=None, headers=None, **kwargs) -> Union[Response, Dict]:
         final_uri = uri
@@ -130,6 +147,8 @@ class WeiboClient(ProxyRefreshMixin):
             else:
                 utils.logger.error(f"[WeiboClient.pong] cookie may be invalid and again login...")
         except Exception as e:
+            if managed.active():
+                raise
             utils.logger.error(f"[WeiboClient.pong] Pong weibo failed: {e}, and try to login again...")
             ping_flag = False
         return ping_flag
@@ -214,15 +233,19 @@ class WeiboClient(ProxyRefreshMixin):
         is_end = False
         state = await managed.progress("comments",note_id)
         is_end = state.get("done",False)
-        if managed.active() and (await managed.full("comment") or not await managed.admitted(note_id)): return []
+        if managed.active() and (await managed.full("comment", note_id) or not await managed.admitted(note_id)): return []
         max_id = state.get("cursor",-1)
         max_id_type = state.get("max_id_type",0)
+        progress = managed.PageProgress(max_id)
         while not is_end and len(result) < max_count:
             comments_res = await self.get_note_comments(note_id, max_id, max_id_type)
+            if managed.active() and not isinstance(comments_res.get("data"), list):
+                raise DataFetchError("评论响应缺少列表")
             max_id: int = comments_res.get("max_id")
             max_id_type: int = comments_res.get("max_id_type")
             comment_list: List[Dict] = comments_res.get("data", [])
-            is_end = not max_id or not comment_list
+            is_end = not max_id or max_id == "0" or not comment_list
+            progress.check((item.get("id") for item in comment_list), cursor=max_id, more=not is_end)
             if len(result) + len(comment_list) > max_count:
                 comment_list = comment_list[:max_count - len(result)]
             if callback:  # If callback function exists, execute it
@@ -232,7 +255,7 @@ class WeiboClient(ProxyRefreshMixin):
             sub_comment_result = await self.get_comments_all_sub_comments(note_id, comment_list, callback)
             result.extend(sub_comment_result)
             await managed.checkpoint("comments",note_id,cursor=max_id,max_id_type=max_id_type,done=is_end)
-            if await managed.full("comment"): break
+            if await managed.full("comment", note_id): break
         return result
 
     @staticmethod
@@ -270,23 +293,24 @@ class WeiboClient(ProxyRefreshMixin):
         :return:
         """
         url = f"{self._host}/detail/{note_id}"
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request("GET", url, timeout=self.timeout, headers=self.headers)
-            await raw_archive.capture_http("wb", "GET", url, response)
-            if managed.active() and response.status_code in (401, 403, 429):
-                raise managed.BoundaryExit("awaiting_login")
-            if response.status_code != 200:
-                raise DataFetchError(f"get weibo detail err: {response.text}")
+
+        async def operation():
+            response = await self.request_guard.send(self, "wb", "GET", url,
+                                                     client_factory=make_async_client, headers=self.headers)
+            await self.request_guard.classify(response)
             match = re.search(r'var \$render_data = (\[.*?\])\[0\]', response.text, re.DOTALL)
-            if match:
-                render_data_json = match.group(1)
-                render_data_dict = json.loads(render_data_json)
-                note_detail = render_data_dict[0].get("status")
-                note_item = {"mblog": note_detail}
-                return note_item
-            else:
-                utils.logger.info(f"[WeiboClient.get_note_info_by_id] $render_data value not found")
-                return dict()
+            if not match:
+                raise DataFetchError("微博详情未返回有效内容")
+            try:
+                data = json.loads(match.group(1))
+            except ValueError as exc:
+                raise DataFetchError("微博详情响应无法解析") from exc
+            note = data[0].get("status") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+            if not isinstance(note, dict) or not note or (managed.active() and str(note_id) not in (str(note.get("id")), str(note.get("bid")))):
+                raise DataFetchError("微博详情与目标不匹配")
+            return {"mblog": note}
+
+        return await self.request_guard.run(operation, self)
 
 
     async def get_creator_container_info(self, creator_id: str) -> Dict:
@@ -377,9 +401,12 @@ class WeiboClient(ProxyRefreshMixin):
         crawler_total_count = 0
         state = await managed.progress("creator")
         since_id = state.get("since_id",since_id)
+        progress = managed.PageProgress(since_id)
         crawler_total_count = state.get("count",0)
         while notes_has_more and not state.get("done"):
             notes_res = await self.get_notes_by_creator(creator_id, container_id, since_id)
+            if managed.active() and not isinstance(notes_res.get("cards"), list):
+                raise DataFetchError("作者响应缺少微博列表")
             if not notes_res:
                 utils.logger.error(f"[WeiboClient.get_notes_by_creator] The current creator may have been banned by Weibo, so they cannot access the data.")
                 break
@@ -391,13 +418,14 @@ class WeiboClient(ProxyRefreshMixin):
             notes = notes_res["cards"]
             utils.logger.info(f"[WeiboClient.get_all_notes_by_creator] got user_id:{creator_id} notes len : {len(notes)}")
             notes = [note for note in notes if note.get("card_type") == 9]
+            crawler_total_count += 10
+            notes_has_more = notes_res.get("cardlistInfo", {}).get("total", 0) > crawler_total_count
+            progress.check(((item.get("mblog") or {}).get("id") for item in notes), cursor=since_id, more=notes_has_more)
             metrics = managed.begin_page()
             if callback:
                 await callback(notes)
             await asyncio.sleep(crawl_interval)
             result.extend(notes)
-            crawler_total_count += 10
-            notes_has_more = notes_res.get("cardlistInfo", {}).get("total", 0) > crawler_total_count
             await managed.checkpoint("creator",since_id=since_id,count=crawler_total_count,done=not notes_has_more,metrics=metrics)
             if await managed.full("content"): break
         return result

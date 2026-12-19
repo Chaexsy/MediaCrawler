@@ -82,7 +82,14 @@ async def update_weibo_note(note_item: Dict):
     mblog: Dict = note_item.get("mblog") or {}
     user_info: Dict = mblog.get("user") or {}
     note_id = mblog.get("id")
-    content_text = mblog.get("text")
+    from database.lead_state import explicit_withdrawal, stamp
+    if note_id and explicit_withdrawal(mblog):
+        from database import task_mapping
+        if task_mapping.active():
+            withdrawal = {"note_id": note_id}
+            stamp(withdrawal, mblog)
+            return await task_mapping.save("wb", withdrawal)
+    content_text = mblog.get("longTextContent") or mblog.get("text") or ""
     clean_text = re.sub(r"<.*?>", "", content_text)
     # 教学版：原始 user_id 匿名化为 creator_hash，昵称脱敏；
     # 不采集头像/主页链接/性别/IP 归属地等可定位真人的信息。
@@ -105,6 +112,7 @@ async def update_weibo_note(note_item: Dict):
     }
     utils.logger.info(f"[store.weibo.update_weibo_note] weibo note id:{note_id}, title:{save_content_item.get('content')[:24]} ...")
     save_content_item.update(note_region({**mblog, **save_content_item}))
+    stamp(save_content_item, mblog, complete=not mblog.get("isLongText") or bool(mblog.get("longTextContent")))
     await WeibostoreFactory.create_store().store_content(content_item=save_content_item)
 
 
@@ -134,9 +142,9 @@ async def update_weibo_note_comment(note_id: str, comment_item: Dict):
     Returns:
 
     """
-    if not comment_item or not note_id:
+    if not comment_item or not comment_item.get("id") or not note_id:
         return
-    comment_id = str(comment_item.get("id"))
+    comment_id = str(comment_item["id"])
     user_info: Dict = comment_item.get("user") or {}
     content_text = comment_item.get("text")
     clean_text = re.sub(r"<.*?>", "", content_text)

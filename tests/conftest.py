@@ -113,3 +113,31 @@ def sample_xhs_creator():
 def isolate_request_pacing(request, monkeypatch):
     if request.path.name not in ("test_browser_accounts.py", "test_shared_request_guard.py"):
         monkeypatch.setattr("tools.request_guard.interruptible_wait", AsyncMock())
+
+
+@pytest.fixture
+def authorized_test_accounts():
+    """Give the existing offline queue scenarios independent, explicitly scoped test grants."""
+    from datetime import datetime
+    import json
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from api.services.source_control import OPERATION_LABELS
+    from database.task_models import CrawlerAccount, CrawlerSource
+
+    def add_fixture_sources(session, *_):
+        for account in list(session.new):
+            if (not isinstance(account, CrawlerAccount) or account.source_id
+                    or account.platform not in ("xhs", "dy", "wb")):
+                continue
+            account.source_id = account.account_id
+            session.add(CrawlerSource(source_id=account.source_id, platform=account.platform,
+                subject=account.account_id, application="offline", purpose="test", evidence="fixture",
+                retention="fixture", display_scope="fixture", operations_json=json.dumps(list(OPERATION_LABELS)),
+                expires_at=datetime(2099, 1, 1), enabled=True, daily_budget=10000))
+
+    event.listen(Session, "before_flush", add_fixture_sources)
+    try:
+        yield
+    finally:
+        event.remove(Session, "before_flush", add_fixture_sources)

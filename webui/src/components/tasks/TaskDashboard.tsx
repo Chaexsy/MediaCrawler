@@ -35,6 +35,7 @@ import { Workers } from './Workers'
 import { BrowserVerification } from './BrowserVerification'
 import { liveVerificationPhases, verificationLabels } from './verificationState'
 import { SwitchAccount } from './SwitchAccount'
+import { Diagnostics, TaskUsage } from './SourceControl'
 import './tasks.css'
 
 const Results = lazy(() =>
@@ -329,6 +330,8 @@ function Detail({
         累计采集量按任务去重统计，删除记录后仍计入已使用配额。
       </p>
       {t.risk_blocked && <p className="notice" role="alert">账号风险待处理 · {t.risk_events.map(event => event.reason).join(' · ')}</p>}
+      {!t.risk_blocked && t.source_block && <p className="notice" role="alert">{t.source_block}</p>}
+      {['xhs', 'dy', 'wb'].includes(t.platform) && <TaskUsage task={t} />}
       <div className="task-actions">
         <SwitchAccount task={t} />
         {t.purpose === 'crawl' && (
@@ -357,7 +360,8 @@ function Detail({
             <button
               className={['start', 'resume'].includes(a) ? 'primary' : ''}
               key={a}
-              disabled={change.isPending || (t.risk_blocked && ['start', 'resume', 'retry', 'run', 'reset'].includes(a))}
+              disabled={change.isPending || (t.risk_blocked && a === 'reset') ||
+                (!!(t.source_block || t.risk_blocked) && ['start', 'resume', 'retry', 'run'].includes(a))}
               onClick={() =>
                 a === 'reset' ? setReset(true) : change.mutate(a as Action)
               }
@@ -447,6 +451,16 @@ function Detail({
               </small>}
             </dd>
           </div>
+          {['xhs', 'dy', 'wb'].includes(t.platform) && <div>
+            <dt>本轮业务请求</dt>
+            <dd>{t.started_at ? t.statistics_complete ? `${t.requests_used} 次` : '未完整统计' : '待启动'} · 上限 {t.request_budget ?? '不限'}
+              <small>最小间隔 {Math.max(5, t.storage.request_interval)} 秒</small>
+              {t.storage.enable_comments && <small>每帖每轮评论上限 {t.storage.comment_per_post ?? '沿用任务上限'}</small>}
+              {t.platform === 'xhs' && <small>详情去重与地点补查 · {t.storage.savings_mode === 'apply' ? '实际节省' : '先观察'}</small>}
+              {t.last_page_at && <small>最近成功分页 {new Date(t.last_page_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}</small>}
+              {t.authorization_until && <small>授权截止 {new Date(t.authorization_until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}（北京时间）</small>}
+            </dd>
+          </div>}
           <div>
             <dt>城市 / 地点</dt>
             <dd>{String(t.filters.city || '不限')}</dd>
@@ -459,7 +473,7 @@ function Detail({
       </details>
       <div className="task-heading">
         <h3>分片采集统计</h3>
-        <small>已执行 {executed} / {t.shards.length} 个分片</small>
+        <small>已执行 {executed} / {t.shards.filter(s => s.skip_reason !== 'rotation').length} 个分片</small>
       </div>
       {sharedAccount && (
         <p className="muted shard-account">
@@ -494,13 +508,14 @@ function Detail({
                     {verificationLabels[s.verification?.phase || ''] || (s.status === 'skipped' ? '未执行' : labels[s.status] || s.status)}
                   </span>
                   {s.skip_reason ? (
-                    <small>{s.skip_reason === 'content_limit' ? '任务已达内容上限' : '无执行记录'}</small>
+                    <small>{s.skip_reason === 'rotation' ? '本轮未选中' : s.skip_reason === 'content_limit' ? '任务已达内容上限' : '无执行记录'}</small>
                   ) : s.attempts > 0 ? (
                     <small>第 {s.current_page} 页 · 执行 {s.attempts} 次</small>
                   ) : (
                     <small>尚未执行</small>
                   )}
                   {s.last_error && <small className="danger-text">{s.last_error}</small>}
+                  {s.status === 'queued' && s.next_run_at && <small>最早执行时间 {new Date(s.next_run_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}（北京时间）</small>}
                 </td>
                 <td className="shard-count">{s.stored_content_count.toLocaleString()}</td>
                 <td className="shard-count">{s.stored_comment_count.toLocaleString()}</td>
@@ -513,7 +528,7 @@ function Detail({
                   )}
                   {['xhs', 'dy', 'wb'].includes(t.platform) && t.purpose === 'crawl' && s.account_id && (
                     ['queued', ...liveVerificationPhases].includes(s.verification?.phase || '') ||
-                    (t.platform === 'xhs' && !live && !t.risk_blocked && ['failed', 'paused', 'awaiting_login'].includes(s.status))
+                    (!live && !t.risk_blocked && t.account_ids.includes(s.account_id) && ['failed', 'paused', 'interrupted', 'awaiting_login'].includes(s.status))
                   ) && <button disabled={verification.isPending} onClick={() => openVerification(s.shard_id)}>打开安全验证</button>}
                   {s.status === 'awaiting_login' && !liveVerificationPhases.includes(s.verification?.phase || '') &&
                     (s.worker_id ? (
@@ -803,13 +818,14 @@ export function TaskDashboard({
                           '包含采集与账号验证任务',
                           '正在采集或等待 Worker',
                           '达到配额或完成全部目标',
-                          '登录、失败或中断待处理',
+                          '登录、异常暂停、失败或中断',
                         ][i]
                       }
                     </small>
                   </div>
                 ))}
               </div>
+              <Diagnostics openTask={openTask} openAccounts={() => setTab(2)} />
               <section className="task-panel task-table-panel">
                 <div className="table-toolbar">
                   <div className="search-input">
@@ -891,9 +907,9 @@ export function TaskDashboard({
                             </button>
                             <small
                               className="cell-secondary"
-                              title={t.last_error || t.targets.join('、')}
+                              title={t.last_error || t.source_block || t.targets.join('、')}
                             >
-                              {t.last_error ||
+                              {t.last_error || t.source_block ||
                                 t.current_target ||
                                 t.targets.join('、')}
                             </small>
@@ -932,9 +948,9 @@ export function TaskDashboard({
                                 t.shards.filter((s) => s.attempts > 0)
                                   .length
                               }
-                              /{t.shards.length} 分片
-                              {t.shards.some((s) => s.status === 'skipped') && (
-                                <> · 跳过 {t.shards.filter((s) => s.status === 'skipped').length}</>
+                              /{t.shards.filter(s => s.skip_reason !== 'rotation').length} 分片
+                              {t.shards.some((s) => s.status === 'skipped' && s.skip_reason !== 'rotation') && (
+                                <> · 跳过 {t.shards.filter((s) => s.status === 'skipped' && s.skip_reason !== 'rotation').length}</>
                               )}
                               {' '}· 重试 {t.retry_count}
                             </small>

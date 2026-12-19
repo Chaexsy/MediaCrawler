@@ -2,7 +2,7 @@
 
 from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, Response
 from sqlalchemy import select, func
 
 from api.schemas.tasks import (
@@ -19,8 +19,10 @@ from api.schemas.tasks import (
     RecordDeleteRequest,
     SwitchAccountRequest,
     RiskReviewRequest,
+    LeadReviewRequest,
+    SourceRequest,
 )
-from api.services import proxy_service, task_results
+from api.services import collection_diagnostics, lead_review, proxy_service, source_control, task_results
 from api.services.task_service import get_task_service, find_qr
 from api.services.task_store import public
 from api.services.secrets import encrypt_secret
@@ -37,6 +39,8 @@ Kind = Literal["content", "comments"]
 Platform = Literal["xhs", "dy", "tieba", "wb"]
 ResultPlatform = Literal["xhs", "dy", "tieba", "wb", "bili", "ks", "zhihu"]
 ResultKind = Literal["content", "comments", "dynamics"]
+LeadPlatform = Literal["xhs", "dy", "wb"]
+LeadStatus = Literal["pending", "review", "verified", "resolved", "dismissed", "withdrawn"]
 Action = Literal["start", "pause", "resume", "stop", "retry", "reset", "run"]
 
 
@@ -75,15 +79,18 @@ async def task_summary():
         counts = dict(
             (
                 await db.execute(
-                    select(m.CrawlerTask.status, func.count()).group_by(m.CrawlerTask.status)
+                    select(m.CrawlerTask.status, func.count()).where(m.CrawlerTask.status != "archived").group_by(m.CrawlerTask.status)
                 )
             ).all()
         )
+        blocked = await db.scalar(select(func.count()).select_from(m.CrawlerTask).where(
+            m.CrawlerTask.status.in_(("paused", "pausing")),
+            m.CrawlerTask.error_code.is_not(None) | (m.CrawlerTask.risk_event_ids_json != "[]")))
     return {
         "total": sum(counts.values()),
         "running": sum(counts.get(s, 0) for s in ("queued", "running", "pausing", "stopping")),
         "completed": counts.get("completed", 0),
-        "attention": sum(counts.get(s, 0) for s in ("awaiting_login", "failed", "interrupted")),
+        "attention": blocked + sum(counts.get(s, 0) for s in ("awaiting_login", "failed", "interrupted")),
     }
 
 
@@ -133,12 +140,44 @@ async def logs(
     return await repo.logs(task_id, limit, after_id)
 
 
-async def query_results(platform, kind, tid, keyword, account_id, limit, offset, fmt=None, province=None, city=None):
+@router.get("/{task_id}/usage")
+async def usage(task_id: str, run_number: Optional[int] = Query(None, ge=0)):
+    return await checked(collection_diagnostics.task_usage(repo, task_id, run_number))
+
+
+@router.get("/{task_id}/usage/history")
+async def usage_history(task_id: str, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
+    return await checked(collection_diagnostics.usage_history(repo, task_id, limit, offset))
+
+
+@router.get("/{task_id}/keyword-yield")
+async def keyword_yield(task_id: str, run_number: Optional[int] = Query(None, ge=0)):
+    return await checked(lead_review.keyword_yield(repo, task_id, run_number))
+
+
+@capabilities_router.get("/leads/{platform}/{result_id}/history")
+async def lead_history(platform: LeadPlatform, result_id: int):
+    return await checked(lead_review.history(repo, platform, result_id))
+
+
+@capabilities_router.post("/leads/{platform}/{result_id}/review")
+async def review_lead(platform: LeadPlatform, result_id: int, request: LeadReviewRequest):
+    return await checked(lead_review.review(repo, platform, result_id, request))
+
+
+@capabilities_router.get("/diagnostics")
+async def diagnostics():
+    return await collection_diagnostics.overview(repo)
+
+
+async def query_results(platform, kind, tid, keyword, account_id, limit, offset, fmt=None, province=None, city=None,
+                        lead_status=None, deduplicate=False):
     if platform not in task_results.RESULT_TABLES:
         raise HTTPException(422, "该平台结果请通过历史文件查看")
     if kind == "dynamics" and (platform != "bili" or tid or account_id):
         raise HTTPException(422, "动态查询适用于哔哩哔哩的历史数据")
-    query, fields = task_results.statement(platform, kind, tid, keyword, account_id, province=province, city=city)
+    query, fields = task_results.statement(platform, kind, tid, keyword, account_id, province=province, city=city,
+                                           lead_status=lead_status, deduplicate=deduplicate)
     if fmt:
         return StreamingResponse(
             task_results.export(repo, query, fields, fmt),
@@ -154,6 +193,8 @@ async def query_results(platform, kind, tid, keyword, account_id, limit, offset,
 async def results(
     task_id: str,
     kind: Kind = "content",
+    deduplicate: bool = False,
+    lead_status: Optional[LeadStatus] = None,
     keyword: Optional[str] = None,
     account_id: Optional[str] = None,
     province: Optional[str] = Query(None, max_length=64),
@@ -163,7 +204,8 @@ async def results(
 ):
     task = await get_task(task_id)
     return await query_results(
-        task["platform"], kind, task_id, keyword, account_id, limit, offset, province=province, city=city
+        task["platform"], kind, task_id, keyword, account_id, limit, offset, province=province, city=city,
+        lead_status=lead_status, deduplicate=deduplicate,
     )
 
 
@@ -171,6 +213,8 @@ async def results(
 async def export(
     task_id: str,
     kind: Kind = "content",
+    deduplicate: bool = False,
+    lead_status: Optional[LeadStatus] = None,
     keyword: Optional[str] = None,
     account_id: Optional[str] = None,
     province: Optional[str] = Query(None, max_length=64),
@@ -179,7 +223,7 @@ async def export(
 ):
     task = await get_task(task_id)
     return await query_results(
-        task["platform"], kind, task_id, keyword, account_id, 0, 0, format, province, city
+        task["platform"], kind, task_id, keyword, account_id, 0, 0, format, province, city, lead_status, deduplicate
     )
 
 
@@ -187,6 +231,8 @@ async def export(
 async def records(
     platform: ResultPlatform = "xhs",
     kind: ResultKind = "content",
+    deduplicate: bool = False,
+    lead_status: Optional[LeadStatus] = None,
     keyword: Optional[str] = None,
     account_id: Optional[str] = None,
     province: Optional[str] = Query(None, max_length=64),
@@ -195,13 +241,15 @@ async def records(
     offset: int = Query(0, ge=0),
     format: Optional[Literal["csv", "json"]] = None,
 ):
-    return await query_results(platform, kind, None, keyword, account_id, limit, offset, format, province, city)
+    return await query_results(platform, kind, None, keyword, account_id, limit, offset, format, province, city,
+                               lead_status, deduplicate)
 
 
 @capabilities_router.get("/data/regions")
 async def region_options(
     platform: ResultPlatform = "xhs",
     kind: ResultKind = "content",
+    lead_status: Optional[LeadStatus] = None,
     task_id: Optional[str] = None,
     keyword: Optional[str] = None,
     account_id: Optional[str] = None,
@@ -212,10 +260,10 @@ async def region_options(
         platform = task["platform"]
     if kind == "dynamics" and (platform != "bili" or task_id or account_id):
         raise HTTPException(422, "动态查询适用于哔哩哔哩的历史数据")
-    query, _ = task_results.statement(platform, kind, task_id, keyword, account_id)
+    query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, lead_status=lead_status)
     options = await task_results.regions(repo, query)
     if province:
-        query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, province=province)
+        query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, province=province, lead_status=lead_status)
         options["cities"] = (await task_results.regions(repo, query))["cities"]
     return options
 
@@ -237,6 +285,13 @@ async def record_images(platform: ResultPlatform, record_id: int, kind: Kind = "
     from api.services.result_images import images
 
     return await checked(images(repo, platform, record_id, kind))
+
+
+@capabilities_router.get("/data/records/{platform}/{record_id}/images/{index}")
+async def stored_image(platform: LeadPlatform, record_id: int, index: int):
+    from api.services.result_images import stored_image
+    data, mime = await checked(stored_image(repo, platform, record_id, index))
+    return Response(data, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @capabilities_router.delete("/data/records")
@@ -291,6 +346,21 @@ async def qr_status(task_id: str, shard_id: Optional[str] = None):
         return {"ready": False, "updated_at": None}
 
 
+@capabilities_router.get("/sources")
+async def list_sources():
+    return await source_control.list_sources(repo)
+
+
+@capabilities_router.post("/sources", status_code=201)
+async def create_source(request: SourceRequest):
+    return await checked(source_control.save_source(repo, request))
+
+
+@capabilities_router.put("/sources/{source_id}")
+async def update_source(source_id: str, request: SourceRequest):
+    return await checked(source_control.save_source(repo, request, source_id))
+
+
 @accounts_router.get("", response_model=list[AccountResponse])
 async def accounts(platform: Optional[str] = None):
     async with repo.sessions() as db:
@@ -298,6 +368,9 @@ async def accounts(platform: Optional[str] = None):
         if platform:
             q = q.where(m.CrawlerAccount.platform == platform)
         busy = set(await db.scalars(select(m.CrawlerTaskShard.account_id).where(m.CrawlerTaskShard.lease_token.is_not(None))))
+        if busy:
+            sources = select(m.CrawlerAccount.source_id).where(m.CrawlerAccount.account_id.in_(busy))
+            busy.update(await db.scalars(select(m.CrawlerAccount.account_id).where(m.CrawlerAccount.source_id.in_(sources))))
         return [{**public(row, {"encrypted_cookies"}), "busy": row.account_id in busy} for row in await db.scalars(q)]
 
 

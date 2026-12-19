@@ -17,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
@@ -47,6 +48,13 @@ class CrawlerTask(Base):
     control_requested = Column(String(16), nullable=False, default="")
     total_quota = Column(Integer, nullable=True)
     total_comment_quota = Column(Integer, nullable=True)
+    request_budget = Column(Integer, nullable=True)
+    requests_used = Column(Integer, nullable=False, default=0, server_default="0")
+    refresh_used = Column(Integer, nullable=False, default=0, server_default="0")
+    round_comments = Column(Integer, nullable=False, default=0, server_default="0")
+    last_page_at = Column(DateTime, nullable=True)
+    error_code = Column(String(40), nullable=True)
+    authorization_until = Column(DateTime, nullable=True)
     content_count = Column(Integer, nullable=False, default=0)
     comment_count = Column(Integer, nullable=False, default=0)
     failure_count = Column(Integer, nullable=False, default=0)
@@ -76,6 +84,38 @@ class CrawlerTask(Base):
     )
 
 
+class CrawlerTaskRun(Base):
+    __tablename__ = "crawler_task_runs"
+    task_id = Column(String(36), ForeignKey("crawler_tasks.task_id", ondelete="CASCADE"), primary_key=True)
+    run_number = Column(Integer, primary_key=True)
+    started_at = Column(DateTime)
+    finished_at = Column(DateTime)
+    new_content_count = Column(Integer)
+    statistics_complete = Column(Boolean, nullable=False)
+
+
+class CrawlerMediaJob(Base):
+    """Only the first insert queues work. Completion removes the encrypted download plan."""
+    __tablename__ = "crawler_media_jobs"
+    platform = Column(String(8), primary_key=True)
+    result_id = Column(BigInteger, primary_key=True)
+    task_id = Column(String(36), ForeignKey("crawler_tasks.task_id", ondelete="CASCADE"), nullable=False)
+    shard_id = Column(String(36), nullable=False)
+    source_id = Column(String(36), nullable=False)
+    grant_version = Column(Integer, nullable=False)
+    manifest = Column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=False)
+    __table_args__ = (Index("ix_media_shard", "task_id", "shard_id"),)
+
+
+class CrawlerMediaObject(Base):
+    """One destination for identical image bytes in each platform's private namespace."""
+    __tablename__ = "crawler_media_objects"
+    platform = Column(String(8), primary_key=True)
+    sha256 = Column(String(64), primary_key=True)
+    object_key = Column(String(160), nullable=False, unique=True)
+    writer_lease = Column(String(36))
+
+
 class CrawlerTaskShard(Base):
     __tablename__ = "crawler_task_shards"
 
@@ -99,6 +139,7 @@ class CrawlerTaskShard(Base):
     worker_id = Column(String(128), nullable=True, index=True)
     lease_token = Column(String(36), nullable=True, unique=True)
     attempts = Column(Integer, nullable=False, default=0)
+    last_progress_at = Column(DateTime, nullable=True)
     heartbeat_at = Column(DateTime(timezone=True), nullable=True)
     last_error = Column(Text, nullable=True)
     next_run_at = Column(DateTime(timezone=True), nullable=True, index=True)
@@ -111,6 +152,15 @@ class CrawlerTaskShard(Base):
     )
 
     __table_args__ = (Index("ix_task_shards_claim", "status", "next_run_at"),)
+
+
+class CrawlerServiceWait(Base):
+    """Server-specified service outage, independent of account restrictions."""
+
+    __tablename__ = "crawler_service_waits"
+
+    platform = Column(String(32), primary_key=True)
+    retry_at = Column(DateTime, nullable=False)
 
 
 class CrawlerCheckpoint(Base):
@@ -189,6 +239,34 @@ class CrawlerTaskContentMap(Base):
     )
 
 
+class CrawlerQueryHit(Base):
+    """A search result can belong to several queries without consuming more quota."""
+    __tablename__ = "crawler_query_hits"
+    task_id = Column(String(36), primary_key=True)
+    run_number = Column(Integer, primary_key=True)
+    shard_id = Column(String(36), primary_key=True)
+    content_id = Column(String(255), primary_key=True)
+    admitted = Column(Boolean, nullable=False, default=False)
+    first_hit = Column(Boolean, nullable=False, default=False)
+    reused = Column(Boolean, nullable=False, default=False)
+    __table_args__ = (Index("ix_hit_task_content", "task_id", "content_id"),)
+
+
+class CrawlerContentChange(Base):
+    """Version evidence belongs to a stable result row, independently of task retention."""
+    __tablename__ = "crawler_content_changes"
+    platform = Column(String(8), primary_key=True)
+    result_id = Column(BigInteger, primary_key=True)
+    version = Column(Integer, primary_key=True)
+    content_id = Column(String(255), nullable=False)
+    task_id = Column(String(36))
+    response_id = Column(String(36))
+    changed_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    fields_json = Column(Text, nullable=False)
+    status = Column(String(16), nullable=False)
+    reason = Column(String(500), nullable=False)
+
+
 class CrawlerTaskCommentMap(Base):
     __tablename__ = "crawler_task_comment_map"
 
@@ -199,6 +277,7 @@ class CrawlerTaskCommentMap(Base):
     platform = Column(String(32), nullable=False)
     comment_id = Column(String(255), nullable=False)
     content_id = Column(String(255), nullable=True)
+    run_number = Column(Integer, nullable=True)
     account_id = Column(String(36), nullable=True, index=True)
     result_table = Column(String(128), nullable=False)
     result_id = Column(String(64), nullable=True)
@@ -207,6 +286,7 @@ class CrawlerTaskCommentMap(Base):
 
     __table_args__ = (
         UniqueConstraint("task_id", "platform", "comment_id", name="uq_task_comment"),
+        Index("ix_comment_run_post", "task_id", "run_number", "content_id"),
     )
 
 
@@ -214,6 +294,8 @@ class CrawlerAccount(Base):
     __tablename__ = "crawler_accounts"
 
     account_id = Column(String(36), primary_key=True)
+    source_id = Column(String(36), nullable=True, index=True)
+    last_business_at = Column(DateTime, nullable=True)
     name = Column(String(255), nullable=False)
     platform = Column(String(32), nullable=False, index=True)
     login_type = Column(String(32), nullable=False, default="qrcode")
@@ -239,6 +321,52 @@ class CrawlerAccount(Base):
         default=datetime.utcnow,
         onupdate=datetime.utcnow,
     )
+
+
+class CrawlerSource(Base):
+    """One operator-confirmed permission and accounting boundary per platform subject."""
+    __tablename__ = "crawler_sources"
+    source_id = Column(String(36), primary_key=True)
+    platform = Column(String(32), nullable=False)
+    subject = Column(String(120), nullable=False)
+    application = Column(String(120), nullable=False)
+    purpose = Column(String(255), nullable=False)
+    evidence = Column(String(255), nullable=False)
+    retention = Column(String(255), nullable=False)
+    display_scope = Column(String(255), nullable=False)
+    operations_json = Column(Text, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    enabled = Column(Boolean, nullable=False, default=False)
+    daily_budget = Column(Integer, nullable=False)
+    budget_day = Column(String(10))
+    used = Column(Integer, nullable=False, default=0)
+    last_request_at = Column(DateTime)
+    metadata_misses = Column(Integer, nullable=False, default=0)
+    version = Column(Integer, nullable=False, default=1)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    __table_args__ = (UniqueConstraint("platform", "subject", name="uq_source_subject"),)
+
+
+class CrawlerRequestUsage(Base):
+    """Small daily aggregates survive task deletion and budget resets."""
+    __tablename__ = "crawler_request_usage"
+    day = Column(String(10), primary_key=True)
+    source_id = Column(String(36), primary_key=True)
+    task_id = Column(String(36), primary_key=True)
+    run_number = Column(Integer, primary_key=True)
+    shard_id = Column(String(36), primary_key=True)
+    account_id = Column(String(36), primary_key=True)
+    purpose = Column(String(32), primary_key=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    responses = Column(Integer, nullable=False, default=0)
+    reviews = Column(Integer, nullable=False, default=0)
+    would_skip = Column(Integer, nullable=False, default=0)
+    skipped = Column(Integer, nullable=False, default=0)
+    matched = Column(Integer, nullable=False, default=0)
+    new_place = Column(Integer, nullable=False, default=0)
+    ip_only = Column(Integer, nullable=False, default=0)
+    no_gain = Column(Integer, nullable=False, default=0)
+    __table_args__ = (Index("ix_usage_task_run", "task_id", "run_number"),)
 
 
 class CrawlerProxyPool(Base):
@@ -361,6 +489,8 @@ class CrawlerRiskEvent(Base):
     state = Column(String(32), nullable=False)
     reason = Column(Text, nullable=False)
     evidence_json = Column(Text, nullable=False, default="{}")
+    review_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_review_at = Column(DateTime)
     restriction_until = Column(DateTime, nullable=True)
     resolved_at = Column(DateTime, nullable=True)
     resolution = Column(Text, nullable=True)

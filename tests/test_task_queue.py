@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,8 +25,8 @@ from config.capabilities import FIELDS
 from database import task_mapping as ctx, task_models as m
 
 
-@pytest_asyncio.fixture
-async def repo(tmp_path, monkeypatch):
+@asynccontextmanager
+async def isolated_queue(tmp_path, monkeypatch):
     url = "sqlite+aiosqlite:///" + (tmp_path / "queue.db").as_posix()
     monkeypatch.setenv("MEDIACRAWLER_TASK_DB_URL", url)
     monkeypatch.setenv("MEDIACRAWLER_TASK_DB_OPTION", "sqlite")
@@ -37,8 +38,16 @@ async def repo(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "repo", repo)
     monkeypatch.setattr(routes, "service", TaskService(repo))
     await repo.ensure_schema()
-    yield repo
-    await repo.close()
+    try:
+        yield repo
+    finally:
+        await repo.close()
+
+
+@pytest_asyncio.fixture
+async def repo(tmp_path, monkeypatch, authorized_test_accounts):
+    async with isolated_queue(tmp_path, monkeypatch) as queue:
+        yield queue
 
 
 async def draft(repo, **values):

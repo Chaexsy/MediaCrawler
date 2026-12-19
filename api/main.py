@@ -23,11 +23,13 @@ Or: python -m api.main
 """
 import asyncio
 import os
+import re
 import sys
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -85,8 +87,34 @@ app.include_router(accounts_router, prefix="/api")
 app.include_router(proxy_router, prefix="/api")
 from .routers.workers import router as workers_router
 app.include_router(workers_router, prefix="/api")
-from .routers.verification import router as verification_router
+from .routers.verification import mobile_router, router as verification_router
 app.include_router(verification_router, prefix="/api")
+app.include_router(mobile_router, prefix="/api")
+
+
+@app.get("/verify", include_in_schema=False)
+async def mobile_verification_page():
+    return FileResponse(os.path.join(WEBUI_DIR, "verify.html"), headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src blob: data:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'"
+        ),
+    })
+
+
+@lru_cache(maxsize=1)
+def mobile_assets():
+    html = (Path(WEBUI_DIR) / 'verify.html').read_text(encoding='utf-8')
+    return frozenset(re.findall(r'(?:src|href)="/verify/assets/([\w-]+\.(?:js|css))"', html))
+
+
+@app.get('/verify/assets/{name}', include_in_schema=False)
+async def mobile_verification_asset(name: str):
+    if name not in mobile_assets():
+        raise HTTPException(404)
+    return FileResponse(Path(WEBUI_DIR) / 'assets' / name, headers={'Cache-Control': 'no-store'})
 
 
 @app.get("/")
@@ -108,7 +136,9 @@ async def health_check():
     repo = get_task_service().repo
     roles = await repo.runtime_health()
     return {'status':'ok', 'database':'sqlite' if repo.sqlite else 'mysql',
-            'workers':roles.get('worker',0),'schedulers':roles.get('scheduler',0)}
+            'workers':roles.get('worker',0),'schedulers':roles.get('scheduler',0),
+            'browser_ready_workers': roles.get('browser_ready', 0),
+            'collection_ready': bool(roles.get('browser_ready') and roles.get('scheduler'))}
 
 
 @app.get("/api/env/check")

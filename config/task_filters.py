@@ -161,6 +161,8 @@ def rejection_reason(platform, item, filters, keywords, reference_time=None):
         text = normalized(
             "\n".join(str(item.get(k) or "") for k in ("title", "desc", "content", "tag_list"))
         )
+        if item.get("region_source") in ("place", "app_location"):
+            text += "\n" + normalized(item.get("city")) + "\n" + normalized(item.get("app_location_label"))
         candidates = (
             city_terms(filters["city_code"]) if filters.get("city_code") else [city.strip()]
         )

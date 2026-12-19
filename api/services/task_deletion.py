@@ -59,6 +59,12 @@ async def remove(repo, tid, *, delete_task=False, delete_results=True):
                             .where(getattr(comments, key) == getattr(content, key))
                             .exists()
                         )
+                        if task.platform in ("xhs", "dy", "wb"):
+                            owned = select(content.id).where(query.whereclause)
+                            await db.execute(delete(m.CrawlerContentChange).where(
+                                m.CrawlerContentChange.platform == task.platform,
+                                m.CrawlerContentChange.result_id.in_(owned),
+                            ).execution_options(synchronize_session=False))
                     result = await db.execute(query.execution_options(synchronize_session=False))
                     counts[label + "_deleted"] = result.rowcount
         # Outbox is committed together with the database changes. A restart retries cleanup.
@@ -71,6 +77,9 @@ async def remove(repo, tid, *, delete_task=False, delete_results=True):
                 m.CrawlerProxyLease,
                 m.CrawlerCheckpoint,
                 m.CrawlerTaskContentMap,
+                m.CrawlerMediaJob,
+                m.CrawlerTaskRun,
+                m.CrawlerQueryHit,
                 m.CrawlerTaskCommentMap,
                 m.CrawlerTaskLog,
                 m.CrawlerEvent,

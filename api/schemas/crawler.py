@@ -64,6 +64,7 @@ class SaveDataOptionEnum(str, Enum):
 class CrawlerStartRequest(BaseModel):
     """Crawler start request"""
     platform: PlatformEnum
+    account_id: Optional[str] = Field(default=None, min_length=1, max_length=36)
     login_type: LoginTypeEnum = LoginTypeEnum.QRCODE
     crawler_type: CrawlerTypeEnum = CrawlerTypeEnum.SEARCH
     keywords: str = ""  # Keywords for search mode
@@ -80,12 +81,21 @@ class CrawlerStartRequest(BaseModel):
     cookies: str = ""
     headless: bool = False
     max_notes_count: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT)
+    request_budget: Optional[int] = Field(default=None, ge=1, le=1_000_000, strict=True)
     max_comments_count: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT)
 
 
 class CrawlerStatusResponse(BaseModel):
     """Crawler status response"""
     status: Literal["idle", "running", "stopping", "error"]
+    task_status: Optional[str] = None
+    task_id: Optional[str] = None
+    error_code: Optional[str] = None
+    requests_used: int = 0
+    request_budget: Optional[int] = None
+    last_page_at: Optional[str] = None
+    risk_blocked: bool = False
+    blocked_reason: Optional[str] = None
     platform: Optional[str] = None
     crawler_type: Optional[str] = None
     started_at: Optional[str] = None

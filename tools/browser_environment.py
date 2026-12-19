@@ -7,10 +7,27 @@ from pathlib import Path
 
 import config
 
-ENVIRONMENT_VERSION = "20261208-native-1"
+ENVIRONMENT_VERSION = "20261213-native-2"
+PLAYWRIGHT_VERSION = "1.65.3"
+CHROMIUM_VERSION = "159.0.8154.6"
+MANAGED_PLATFORMS = ("xhs", "dy", "wb")
 VIEWPORT = {"width": 1280, "height": 800}
 CONTEXT_OPTIONS = dict(viewport=VIEWPORT, screen=VIEWPORT, device_scale_factor=1,
                        locale="zh-CN", timezone_id="Asia/Shanghai")
+
+
+def browser_ready(environment):
+    """Legacy workers have no snapshot. A failed diagnostic must never be ignored."""
+    if environment is None:
+        return True
+    if not isinstance(environment, dict) or environment.get("error"):
+        return False
+    checks = environment.get("checks")
+    if not isinstance(checks, dict) or not all(checks.get(key) is True for key in ("browser_start", "version", "chromium")):
+        return False
+    if environment.get("playwright", PLAYWRIGHT_VERSION) != PLAYWRIGHT_VERSION or environment.get("browser", CHROMIUM_VERSION) != CHROMIUM_VERSION:
+        return False
+    return all(checks.get(key, True) is True for key in ("viewport", "screen", "scale", "language", "timezone"))
 
 
 async def launch_browser(chromium, proxy=None):
@@ -63,10 +80,12 @@ async def diagnose():
                   webdriver: navigator.webdriver
                 })""")
                 actual = result["actual"]
-                result["checks"] = dict(viewport=actual["width"] == 1280 and actual["height"] == 800,
-                    screen=actual["screenWidth"] == 1280 and actual["screenHeight"] == 800,
+                result["checks"] = dict(browser_start=True,
+                    viewport=actual["width"] == VIEWPORT["width"] and actual["height"] == VIEWPORT["height"],
+                    screen=actual["screenWidth"] == VIEWPORT["width"] and actual["screenHeight"] == VIEWPORT["height"],
                     scale=actual["scale"] == 1, language=actual["language"] == "zh-CN",
-                    timezone=actual["timezone"] == "Asia/Shanghai", version=result["playwright"] == "1.65.3")
+                    timezone=actual["timezone"] == "Asia/Shanghai", version=result["playwright"] == PLAYWRIGHT_VERSION,
+                    chromium=browser.version == CHROMIUM_VERSION)
             finally:
                 await browser.close()
     except Exception as exc:

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from config.db_config import mysql_db_config, sqlite_db_config
 from database import task_models as m
+from tools.browser_environment import MANAGED_PLATFORMS, browser_ready
 from .secrets import encrypt_secret
 
 ACTIVE = ("running", "awaiting_login")
@@ -37,6 +38,25 @@ def uid():
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def request_block(task, *, new_round=False):
+    if task.authorization_until and task.authorization_until <= utcnow():
+        return "任务授权已到期，请核对授权范围和截止时间"
+    if not new_round and task.request_budget is not None and task.requests_used >= task.request_budget:
+        return "本轮请求预算已用完，请调整预算后继续或手动启动新一轮"
+    return None
+
+
+def running_block(task, shard):
+    now = utcnow()
+    if task.authorization_until and task.authorization_until <= now:
+        return "任务授权已到期，已暂停并保留断点"
+    if shard.status == "running" and shard.last_progress_at:
+        interval = json.loads(task.storage_json).get("request_interval", 5)
+        if (now - shard.last_progress_at).total_seconds() > max(900, 4 * interval):
+            return "分片长时间没有业务进展，已暂停并保留断点"
+    return None
 
 
 def iso(value):
@@ -86,6 +106,30 @@ def report(session, task, message, kind="state", level="info", shard=None, detai
     )
 
 
+async def finish_round(db, task):
+    if task.started_at and task.platform in MANAGED_PLATFORMS:
+        run = await db.get(m.CrawlerTaskRun, (task.task_id, task.run_number))
+        if run and run.finished_at is None:
+            run.finished_at = task.finished_at or utcnow()
+
+
+def select_rotation(task, shards, *, advance=False):
+    settings = json.loads(task.storage_json)
+    pairs = settings.get("rotation_pairs")
+    if not pairs:
+        return
+    index = settings.get("rotation_index", 0)
+    completed = {s.target for s in shards if s.status == "completed"}
+    if advance and completed.issuperset(pairs[index]):
+        index = (index + 1) % len(pairs)
+        settings["rotation_index"] = index
+        task.storage_json = json.dumps(settings, ensure_ascii=False)
+    inactive = {target for pair in pairs for target in pair} - set(pairs[index])
+    for shard in shards:
+        if shard.target in inactive:
+            shard.status = "skipped"
+
+
 def task_view(task, shards):
     fields = ["targets", "filters", "account_ids", "storage", "risk_event_ids"]
     item = public(task, [f + "_json" for f in fields])
@@ -93,6 +137,7 @@ def task_view(task, shards):
         item[key] = json.loads(getattr(task, key + "_json"))
     item["shards"] = [public(s, {"lease_token"}) for s in shards]
     item["risk_blocked"] = bool(item["risk_event_ids"])
+    rotation = {target for pair in item["storage"].get("rotation_pairs", []) for target in pair}
     for shard in item["shards"]:
         # Older workers marked unclaimed shards completed when the task quota was full.
         if shard["status"] == "completed" and shard["attempts"] == 0:
@@ -100,7 +145,7 @@ def task_view(task, shards):
         shard["skip_reason"] = None
         if shard["status"] == "skipped":
             shard["skip_reason"] = (
-                "content_limit"
+                "rotation" if shard["target"] in rotation else "content_limit"
                 if task.total_quota is not None and task.content_count >= task.total_quota
                 else "not_executed"
             )
@@ -114,6 +159,13 @@ async def stored_counts(db, items):
     ids = [item["task_id"] for item in items]
     if not ids:
         return items
+    from .source_control import annotate_tasks
+    await annotate_tasks(db, items)
+    runs = m.CrawlerTaskRun
+    complete = dict((await db.execute(select(runs.task_id, runs.statistics_complete).join(m.CrawlerTask).where(
+        runs.task_id.in_(ids), runs.run_number == m.CrawlerTask.run_number))).all())
+    for item in items:
+        item["statistics_complete"] = complete.get(item["task_id"]) if item["started_at"] else None
     risks = {row.event_id: public(row) for row in await db.scalars(select(m.CrawlerRiskEvent).where(
         m.CrawlerRiskEvent.event_id.in_({key for item in items for key in item.get("risk_event_ids", [])}))) }
     for item in items:
@@ -275,6 +327,8 @@ class TaskRepository:
                 account = await db.get(m.CrawlerAccount, aid)
                 if not account or account.platform != platform:
                     raise ValueError("所选账号不存在或平台不匹配")
+                if queue and account.risk_state != "clear":
+                    raise ValueError("账号存在未处理风险，请先在账号中心核对")
             if pid := cfg.get("proxy_pool_id"):
                 pool = await db.get(m.CrawlerProxyPool, pid)
                 if not pool or not pool.enabled:
@@ -290,6 +344,8 @@ class TaskRepository:
                     .limit(1)
                 )
                 if previous:
+                    if queue and previous.risk_state != "clear":
+                        raise ValueError("旧版控制台账号存在未处理风险，请先在账号中心核对")
                     ids = [previous.account_id]
             if not ids:
                 # Independent default profiles also let two tasks on the same platform run concurrently.
@@ -302,6 +358,37 @@ class TaskRepository:
                 db.add(account)
                 ids = [account.account_id]
             start_page = cfg["start_page"]
+            authorization_until = cfg.get("authorization_until")
+            if authorization_until:
+                authorization_until = datetime.fromisoformat(authorization_until).astimezone(timezone.utc).replace(tzinfo=None)
+                if queue and authorization_until <= utcnow():
+                    raise ValueError("任务授权已到期，请核对授权范围和截止时间")
+            budget = cfg.get("request_budget") if platform in MANAGED_PLATFORMS else None
+            if previous_task:
+                # Older API clients may edit a task without knowing these fields.
+                if "authorization_until" not in cfg:
+                    authorization_until = previous_task.authorization_until
+                if "request_budget" not in cfg:
+                    budget = previous_task.request_budget
+            if platform in MANAGED_PLATFORMS:
+                cfg["request_budget"] = budget
+                cfg["authorization_until"] = iso(authorization_until)
+            storage = {key: cfg[key] for key in (
+                "enable_comments", "enable_sub_comments", "enable_media", "headless", "request_interval", "start_page",
+            )}
+            from config.task_filters import search_queries
+            queries = search_queries(targets, cfg["filters"])
+            if platform in MANAGED_PLATFORMS:
+                previous_settings = json.loads(previous_task.storage_json) if previous_task else {}
+                if pairs := previous_settings.get("rotation_pairs"):
+                    if cfg["crawler_type"] != "search" or not set(queries).issuperset(t for pair in pairs for t in pair):
+                        raise ValueError("请保留任务配置中的轮换关键词")
+                    storage.update(rotation_pairs=pairs, rotation_index=previous_settings["rotation_index"])
+                for key in ("comment_per_post", "comment_per_round", "savings_mode", "refresh_budget"):
+                    value = cfg.get(key, previous_settings.get(key))
+                    if value is not None:
+                        storage[key] = value
+                        cfg[key] = value
             configuration = dict(
                 name=cfg["name"],
                 platform=platform,
@@ -313,22 +400,12 @@ class TaskRepository:
                 proxy_pool_id=cfg.get("proxy_pool_id"),
                 total_quota=cfg["content_limit"],
                 total_comment_quota=cfg["comment_limit"],
+                request_budget=budget,
+                authorization_until=authorization_until,
                 recovery_policy=cfg["recovery_policy"],
                 schedule_interval_minutes=cfg.get("schedule_interval_minutes"),
                 save_option=cfg["save_option"],
-                storage_json=json.dumps(
-                    {
-                        k: cfg[k]
-                        for k in (
-                            "enable_comments",
-                            "enable_sub_comments",
-                            "enable_media",
-                            "headless",
-                            "request_interval",
-                            "start_page",
-                        )
-                    }
-                ),
+                storage_json=json.dumps(storage),
                 current_page=start_page,
                 status="queued" if queue else "draft",
                 config_fingerprint=hashlib.sha256(
@@ -339,21 +416,30 @@ class TaskRepository:
                 task = previous_task
                 quota_only = True
                 for key, value in configuration.items():
-                    if key in ("total_quota", "current_page", "status", "config_fingerprint"):
+                    if key in ("total_quota", "total_comment_quota", "current_page", "status", "config_fingerprint", "request_budget", "authorization_until"):
                         continue
                     previous_value = getattr(task, key)
                     if key.endswith("_json"):
                         previous_value, value = json.loads(previous_value), json.loads(value)
+                    if key == "storage_json":
+                        for field in ("comment_per_post", "comment_per_round", "savings_mode", "refresh_budget"):
+                            previous_value.pop(field, None)
+                            value.pop(field, None)
                     if previous_value != value:
                         quota_only = False
                         break
                 if quota_only:
                     return await self.update_content_limit(db, task, configuration)
+                if await db.scalar(select(m.CrawlerMediaJob.result_id).where(m.CrawlerMediaJob.task_id == task.task_id).limit(1)):
+                    raise ValueError("请先继续任务完成待处理图片，再修改分片配置")
+                await finish_round(db, task)
                 for model in (m.CrawlerCheckpoint, m.CrawlerProxyLease, m.CrawlerTaskShard):
                     await db.execute(delete(model).where(model.task_id == task.task_id))
                 for key, value in configuration.items():
                     setattr(task, key, value)
                 task.control_requested = ""
+                task.requests_used = task.round_comments = task.refresh_used = 0
+                task.error_code = None
                 task.current_offset = task.checkpoint_version = 0
                 task.started_at = task.finished_at = task.last_error = task.current_target = (
                     None
@@ -369,8 +455,10 @@ class TaskRepository:
                 )
             db.add(task)
             await db.flush()
-            from config.task_filters import search_queries
-
+            if queue:
+                from .source_control import task_block
+                if reason := await task_block(db, task):
+                    raise ValueError(reason)
             shards = [
                 m.CrawlerTaskShard(
                     shard_id=uid(),
@@ -380,8 +468,9 @@ class TaskRepository:
                     status=task.status,
                     current_page=start_page,
                 )
-                for i, t in enumerate(search_queries(targets, cfg["filters"]))
+                for i, t in enumerate(queries)
             ]
+            select_rotation(task, shards)
             db.add_all(shards)
             report(
                 db,
@@ -401,9 +490,18 @@ class TaskRepository:
         reached = task.total_quota is not None and task.content_count >= task.total_quota
         extended = reached and (limit is None or limit > task.total_quota)
         task.total_quota = limit
+        task.total_comment_quota = configuration["total_comment_quota"]
+        task.storage_json = configuration["storage_json"]
+        policy_changed = (task.request_budget, task.authorization_until) != (
+            configuration["request_budget"], configuration["authorization_until"]
+        )
+        task.request_budget = configuration["request_budget"]
+        task.authorization_until = configuration["authorization_until"]
         task.config_fingerprint = configuration["config_fingerprint"]
         shards = await self.shards(db, task.task_id)
         message = "内容上限已更新为" + ("不限" if limit is None else str(limit))
+        if policy_changed:
+            message += "，请求预算和授权设置已更新，本轮已使用次数保留"
         if extended:
             # Older checkpoints do not distinguish exhausted pages from quota truncation.
             # Replay pagination while keeping detail/comment checkpoints and first-hit maps.
@@ -423,6 +521,7 @@ class TaskRepository:
                 shard.current_offset = 0
                 shard.current_cursor = shard.current_since_id = shard.current_search_id = None
                 shard.last_error = shard.next_run_at = None
+            select_rotation(task, shards)
             message += "，任务已暂停待继续；继续后从起始页重查，已采集内容按 ID 去重，分片归属保留"
         report(db, task, message)
         return (await stored_counts(db, [task_view(task, shards)]))[0]
@@ -456,6 +555,8 @@ class TaskRepository:
         query = select(m.CrawlerTask)
         if status:
             query = query.where(m.CrawlerTask.status == status)
+        else:
+            query = query.where(m.CrawlerTask.status != "archived")
         if platform:
             query = query.where(m.CrawlerTask.platform == platform)
         if keyword:
@@ -538,10 +639,22 @@ class TaskRepository:
             ):
                 raise ValueError("任务附件正在清理，请稍后重试")
             shards = await self.shards(db, tid)
+            new_round = action == "run" or (
+                action == "resume" and task.purpose == "crawl"
+                and all(s.status in ("completed", "skipped") for s in shards)
+            )
+            if action in ("start", "resume", "retry", "run"):
+                if reason := request_block(task, new_round=new_round):
+                    raise ValueError(reason)
             if action in ("start", "resume", "retry", "reset", "run"):
                 accounts = await db.scalars(select(m.CrawlerAccount).where(m.CrawlerAccount.account_id.in_(json.loads(task.account_ids_json))))
                 if json.loads(task.risk_event_ids_json) or any(a.risk_state != "clear" for a in accounts):
                     raise ValueError("任务存在未处理的账号风险，请先在账号中心登记处理结果")
+                if action != "reset":
+                    from .source_control import task_block
+                    if reason := await task_block(db, task):
+                        raise ValueError(reason)
+                    task.error_code = None
             if (
                 action == "stop"
                 and (task.status in ("stopped", "stopping") or (task.status == "completed" and task.next_run_at is None))
@@ -556,10 +669,7 @@ class TaskRepository:
             if action == "reset":
                 await self.reset_progress(db, task, shards)
                 db.add(m.CrawlerArtifactCleanup(task_id=tid, cleanup_id=uid()))
-            elif action == "run" or (
-                action == "resume" and task.purpose == "crawl"
-                and all(s.status in ("completed", "skipped") for s in shards)
-            ):
+            elif new_round:
                 if task.purpose != "crawl":
                     raise ValueError("新一轮运行仅适用于采集任务")
                 await self.queue_new_run(db, task, shards)
@@ -575,6 +685,8 @@ class TaskRepository:
                 task.status = pending if any(s.lease_token for s in shards) else resting
                 if task.status == resting:
                     task.finished_at = utcnow()
+                    if resting == "stopped":
+                        await finish_round(db, task)
             else:
                 if any(s.lease_token for s in shards):
                     raise ValueError("分片仍在退出")
@@ -593,11 +705,15 @@ class TaskRepository:
 
     async def queue_new_run(self, db, task, shards):
         """Restart pagination while retaining first-hit maps and saved detail markers."""
+        await finish_round(db, task)
+        select_rotation(task, shards, advance=task.started_at is not None)
         await db.execute(delete(m.CrawlerCheckpoint).where(
             m.CrawlerCheckpoint.task_id == task.task_id,
-            m.CrawlerCheckpoint.boundary != "detail",
+            m.CrawlerCheckpoint.boundary.not_in(("detail", "account_switch")),
         ))
         task.status, task.control_requested = "queued", ""
+        task.requests_used = task.round_comments = task.refresh_used = 0
+        task.error_code = None
         task.started_at = task.finished_at = task.next_run_at = task.last_error = None
         task.current_target = task.current_worker_id = task.current_proxy_lease_id = None
         task.current_account_id = task.heartbeat_at = None
@@ -607,13 +723,16 @@ class TaskRepository:
         task.checkpoint_version += 1
         for shard in shards:
             shard.status, shard.current_page = "queued", task.current_page
+            shard.account_id = shard.last_progress_at = None
             shard.current_offset = shard.attempts = 0
             shard.current_cursor = shard.current_since_id = shard.current_search_id = None
             shard.last_error = shard.next_run_at = None
+        select_rotation(task, shards)
         report(db, task, "新一轮采集已入队，领取后按实际启动时间计算范围，已采集内容按 ID 去重", "run")
 
     async def enqueue_scheduled(self):
         """The queue lock fences multiple schedulers and manual task operations."""
+        from .source_control import pause_task, task_block
         queued = []
         async with self.write() as db:
             due = (await db.scalars(select(m.CrawlerTask).where(
@@ -625,6 +744,9 @@ class TaskRepository:
             ))).all()
             for task in due:
                 if json.loads(task.risk_event_ids_json):
+                    continue
+                if reason := request_block(task, new_round=True) or await task_block(db, task):
+                    await pause_task(self, db, task, reason)
                     continue
                 shards = await self.shards(db, task.task_id)
                 if any(shard.lease_token for shard in shards) or await db.get(m.CrawlerArtifactCleanup, task.task_id):
@@ -646,8 +768,14 @@ class TaskRepository:
             shard = await db.get(m.CrawlerTaskShard, shard_id)
             if not task or not shard or shard.task_id != tid:
                 raise KeyError(tid)
-            if task.platform != "xhs" or task.purpose != "crawl":
-                raise ValueError("当前任务内扫码重登支持小红书采集任务")
+            if task.purpose != "crawl" or task.platform not in MANAGED_PLATFORMS:
+                raise ValueError("此任务不支持浏览器验证")
+            if not manual and task.platform != "xhs":
+                raise ValueError("任务内扫码重登仅支持小红书采集任务")
+            if shard.status in ("completed", "skipped"):
+                raise ValueError("该分片已经结束，请核对未完成分片")
+            if shard.account_id not in json.loads(task.account_ids_json):
+                raise ValueError("分片原账号已不在任务配置中，请重新核对账号")
             if await db.get(m.CrawlerArtifactCleanup, tid):
                 raise ValueError("任务附件正在清理，请稍后重试")
             shards = await self.shards(db, tid)
@@ -661,14 +789,21 @@ class TaskRepository:
                 shard.lease_token or shard.status == "queued"
             ):
                 return (await stored_counts(db, [task_view(task, shards)]))[0]
+            if reason := request_block(task):
+                raise ValueError(reason)
             if json.loads(task.risk_event_ids_json):
                 raise ValueError("验证会话已结束，请先在账号中心登记风险处理结果")
+            from .source_control import task_block
+            if reason := await task_block(db, task):
+                raise ValueError(reason)
             allowed = ("failed", "paused", "interrupted", "awaiting_login") if manual else ("awaiting_login",)
             if task.status not in allowed or any(s.lease_token for s in shards):
                 raise ValueError("请等待当前分片退出后重新登录")
             account = await db.get(m.CrawlerAccount, shard.account_id) if shard.account_id else None
             if not account or (not manual and account.login_type != "qrcode"):
                 raise ValueError("请在账号中心配置扫码登录后重试")
+            if account.risk_state != "clear" or (account.cooldown_until and account.cooldown_until > utcnow()):
+                raise ValueError("请先核对账号风险和限制期限")
             if await db.scalar(select(m.CrawlerTaskShard.shard_id).where(
                 m.CrawlerTaskShard.account_id == account.account_id,
                 m.CrawlerTaskShard.lease_token.is_not(None),
@@ -685,6 +820,7 @@ class TaskRepository:
             old_state = json.loads(marker.payload_json or "{}")
             if old_state.get("phase") == "verified":
                 old_state = {}
+            old_state.pop("risk_event_id", None)
             marker.payload_json = json.dumps(
                 {**old_state, "requested": True, "phase": "queued", "session_id": uid(), "message": None,
                  "deadline": None, "human_takeover": True, "auto_exhausted": True}
@@ -730,7 +866,8 @@ class TaskRepository:
 
     async def reset_progress(self, db, task, shards):
         tid = task.task_id
-        for model in (m.CrawlerCheckpoint, m.CrawlerTaskContentMap, m.CrawlerTaskCommentMap):
+        await finish_round(db, task)
+        for model in (m.CrawlerCheckpoint, m.CrawlerTaskContentMap, m.CrawlerTaskCommentMap, m.CrawlerQueryHit, m.CrawlerMediaJob):
             await db.execute(delete(model).where(model.task_id == tid))
         task.status, task.control_requested = "draft", ""
         task.content_count = task.comment_count = task.duplicate_count = task.failure_count = (
@@ -739,6 +876,8 @@ class TaskRepository:
         task.started_at = task.finished_at = task.last_error = task.current_target = None
         task.next_run_at = None
         task.run_number = 0
+        task.requests_used = task.round_comments = task.refresh_used = 0
+        task.error_code = task.last_page_at = None
         task.current_account_id = task.current_proxy_lease_id = task.current_worker_id = (
             task.heartbeat_at
         ) = None
@@ -754,13 +893,17 @@ class TaskRepository:
             )
             s.current_cursor = s.current_search_id = s.current_since_id = s.last_error = (
                 s.next_run_at
-            ) = s.account_id = None
+            ) = s.account_id = s.last_progress_at = None
+        select_rotation(task, shards)
 
     async def claim_shard(self, worker_id):
+        from .source_control import members, pause_task, task_block, used_today
         async with self.write() as db:
             worker = await db.get(m.RuntimeHeartbeat, worker_id)
             if worker and (worker.role != "worker" or not worker.accepting_tasks):
                 return None
+            environment = json.loads(worker.environment_json) if worker and worker.environment_json else None
+            ready = browser_ready(environment)
             active = (
                 await db.scalars(
                     select(m.CrawlerTaskShard).where(
@@ -772,6 +915,10 @@ class TaskRepository:
             if len(active) >= slots or any(s.worker_id == worker_id for s in active):
                 return None
             busy = {s.account_id for s in active}
+            running_tasks = {s.task_id for s in active}
+            for aid in list(busy):
+                if aid and (account := await db.get(m.CrawlerAccount, aid)) and account.source_id:
+                    busy.update(await members(db, account))
             rows = (
                 await db.execute(
                     select(m.CrawlerTask, m.CrawlerTaskShard)
@@ -796,8 +943,39 @@ class TaskRepository:
             for tid, sid, payload in verification_rows:
                 if json.loads(payload).get("requested"):
                     pending_verification[tid].add(sid)
+            checked_sources = set()
+            priority = {}
             for task, shard in rows:
-                if json.loads(task.risk_event_ids_json):
+                if task.control_requested or json.loads(task.risk_event_ids_json):
+                    continue
+                if task.task_id not in priority:
+                    settings = json.loads(task.storage_json)
+                    pairs = settings.get("rotation_pairs")
+                    priority[task.task_id] = set()
+                    if pairs:
+                        active_pair = pairs[settings["rotation_index"]]
+                        priority[task.task_id] = {s.target for s in await self.shards(db, task.task_id)
+                                                  if s.target in active_pair and s.status not in ("completed", "skipped")}
+                if priority[task.task_id] and shard.target not in priority[task.task_id]:
+                    continue
+                if task.platform in MANAGED_PLATFORMS:
+                    if task.task_id not in checked_sources:
+                        checked_sources.add(task.task_id)
+                        # A sibling can still be committing the last admitted response.
+                        if reason := await task_block(db, task, check_budget=task.task_id not in running_tasks):
+                            await pause_task(self, db, task, reason)
+                            continue
+                    if task.task_id in running_tasks and task.request_budget is not None and task.requests_used >= task.request_budget:
+                        continue
+                    if not ready:
+                        continue
+                    wait = await db.get(m.CrawlerServiceWait, task.platform)
+                    if wait and wait.retry_at > utcnow():
+                        shard.next_run_at = wait.retry_at
+                        continue
+                if reason := request_block(task):
+                    expired = task.authorization_until and task.authorization_until <= utcnow()
+                    await pause_task(self, db, task, reason, code="authorization" if expired else "task_budget")
                     continue
                 verifying = pending_verification.get(task.task_id, set())
                 if verifying and shard.shard_id not in verifying:
@@ -826,20 +1004,32 @@ class TaskRepository:
                     m.CrawlerCheckpoint.scope == scope_key("reauth", ""),
                 ))
                 reauth_requested = bool(reauth and json.loads(reauth.payload_json).get("requested")) or shard.shard_id in verifying
+                if not ids or (reauth_requested and shard.account_id not in ids):
+                    task.control_requested, task.next_run_at = "pause", None
+                    task.last_error = "分片账号不在任务配置中，请重新核对账号"
+                    shard.status = "paused"
+                    await self.aggregate(db, task)
+                    report(db, task, task.last_error, "account_mismatch", "warning", shard.shard_id)
+                    continue
                 start = shard.target_index % len(ids)
                 ordered = (
                     [shard.account_id] if reauth_requested
                     else list(dict.fromkeys([shard.account_id, *ids[start:], *ids[:start]]))
                 )
                 for aid in ordered:
-                    if not aid or aid in busy:
+                    if aid not in ids or aid in busy:
                         continue
                     acc = await db.get(m.CrawlerAccount, aid)
-                    if acc and acc.risk_state != "clear":
+                    if not acc or acc.platform != task.platform or acc.risk_state != "clear":
                         continue
-                    if acc and acc.cooldown_until and acc.cooldown_until > utcnow():
+                    if task.task_id in running_tasks and acc.source_id:
+                        source = await db.get(m.CrawlerSource, acc.source_id)
+                        if used_today(source, utcnow()) >= source.daily_budget:
+                            busy.add(aid)
+                            continue
+                    if acc.cooldown_until and acc.cooldown_until > utcnow():
                         continue
-                    if acc and (not acc.needs_attention or task.purpose != "crawl" or reauth_requested):
+                    if not acc.needs_attention or task.purpose != "crawl" or reauth_requested:
                         break
                 else:
                     cooling = await db.scalar(select(m.CrawlerAccount.account_id).where(
@@ -857,10 +1047,18 @@ class TaskRepository:
                     token,
                 )
                 shard.attempts += 1
-                shard.heartbeat_at = task.heartbeat_at = utcnow()
+                shard.last_progress_at = shard.heartbeat_at = task.heartbeat_at = utcnow()
+                shard.next_run_at = None
                 if task.started_at is None:
                     task.started_at = utcnow()
+                    if task.run_number == 0 and task.platform in MANAGED_PLATFORMS:
+                        # Resetting results keeps charged requests. Never reuse a billed round number.
+                        task.run_number = await db.scalar(select(func.max(m.CrawlerTaskRun.run_number)).where(
+                            m.CrawlerTaskRun.task_id == task.task_id)) or 0
                     task.run_number += 1
+                    if task.platform in MANAGED_PLATFORMS:
+                        db.add(m.CrawlerTaskRun(task_id=task.task_id, run_number=task.run_number,
+                            started_at=task.started_at, new_content_count=0, statistics_complete=True))
                     from config.task_filters import LOCAL_TIME
                     from media_platform.xhs.search_filters import native_time_filter
 
@@ -873,6 +1071,10 @@ class TaskRepository:
                             native = native_time_filter(filters, task.started_at)
                             message += f"，小红书原生时间筛选 {native or '不限'}"
                         report(db, task, message, "time_window")
+                elif task.platform in MANAGED_PLATFORMS:
+                    run = await db.get(m.CrawlerTaskRun, (task.task_id, task.run_number))
+                    if run:
+                        run.finished_at = None
                 if task.schedule_interval_minutes and task.next_run_at is None:
                     task.next_run_at = utcnow() + timedelta(minutes=task.schedule_interval_minutes)
                 task.status, task.current_worker_id, task.current_account_id = (
@@ -887,8 +1089,8 @@ class TaskRepository:
                     f"Worker 已领取分片 {shard.target_index + 1}，起始页 {shard.current_page}",
                     "claim",
                     shard=shard.shard_id,
-                    details={"account_id": aid, "worker_id": worker_id,
-                             "environment": json.loads(worker.environment_json or "{}") if worker else {}},
+                    details={"account_id": aid, "worker_id": worker_id, "run_number": task.run_number,
+                             "config_fingerprint": task.config_fingerprint, "environment": environment or {}},
                 )
                 await db.flush()
                 return {**public(shard), "platform": task.platform, "purpose": task.purpose}
@@ -935,11 +1137,17 @@ class TaskRepository:
         else:
             task.heartbeat_at = task.current_worker_id = task.current_proxy_lease_id = None
             if task.status == "completed":
-                task.last_error = None
+                task.last_error = task.error_code = None
+                if (task.schedule_interval_minutes and task.next_run_at is None and task.started_at
+                        and not json.loads(task.risk_event_ids_json)
+                        and (task.total_quota is None or task.content_count < task.total_quota)):
+                    task.next_run_at = task.started_at + timedelta(minutes=task.schedule_interval_minutes)
             if task.status != "queued":
                 task.finished_at = utcnow()
+            if task.status in ("completed", "stopped", "failed"):
+                await finish_round(db, task)
 
-    async def finish(self, token, outcome, message=None):
+    async def finish(self, token, outcome, message=None, *, error_code=None):
         async with self.write() as db:
             shard = await db.scalar(
                 select(m.CrawlerTaskShard).where(m.CrawlerTaskShard.lease_token == token)
@@ -947,6 +1155,8 @@ class TaskRepository:
             if not shard:
                 return
             task = await db.get(m.CrawlerTask, shard.task_id)
+            if error_code and not task.control_requested and not json.loads(task.risk_event_ids_json):
+                task.error_code = error_code
             await self.release(db, task, shard, outcome, message)
             await self.aggregate(db, task)
 
@@ -966,11 +1176,25 @@ class TaskRepository:
                     db, await db.get(m.CrawlerProxyEndpoint, lease.endpoint_id), False, None
                 )
         original_outcome = outcome
-        if json.loads(task.risk_event_ids_json) and outcome != "completed":
+        marker = await db.scalar(select(m.CrawlerCheckpoint).where(
+            m.CrawlerCheckpoint.shard_id == shard.shard_id,
+            m.CrawlerCheckpoint.boundary == "verification",
+        ))
+        verification = json.loads(marker.payload_json) if marker else {}
+        if outcome == "interrupted" and verification.get("requested"):
+            # A lost browser cannot be reattached or silently restarted by auto recovery.
+            outcome = "paused"
+        if outcome == "risk_wait":
+            # A sibling can finish or yield while another shard owns the verification window.
+            outcome = "queued"
+        if json.loads(task.risk_event_ids_json) and not (
+            acc and acc.risk_state == "clear" and original_outcome in ("risk_wait", "completed")
+        ):
             outcome = "paused"
         worker_paused = outcome == "paused" and not task.control_requested
         if worker_paused:
             task.control_requested = "pause"
+            task.next_run_at = None
         if task.control_requested:
             if outcome != "completed" and not worker_paused:
                 message = None
@@ -983,6 +1207,10 @@ class TaskRepository:
             }[task.control_requested]
         elif outcome == "cooling_down" and acc:
             outcome, task.control_requested = "paused", "pause"
+        elif outcome == "service_wait":
+            wait = await db.get(m.CrawlerServiceWait, task.platform)
+            outcome = "queued" if wait else "failed"
+            shard.next_run_at = wait.retry_at if wait else None
         elif outcome == "account_unavailable" and acc:
             acc.needs_attention, acc.last_error = True, message
             acc.failure_count += 1
@@ -1015,13 +1243,13 @@ class TaskRepository:
         if original_outcome == "awaiting_login" and acc and message:
             acc.login_status, acc.needs_attention, acc.last_error = "expired", True, message
             acc.failure_count += 1
-        if outcome in ("paused", "stopped", "failed", "interrupted"):
-            marker = await db.scalar(select(m.CrawlerCheckpoint).where(
-                m.CrawlerCheckpoint.shard_id == shard.shard_id,
-                m.CrawlerCheckpoint.boundary == "verification",
-            ))
-            verification = json.loads(marker.payload_json) if marker else {}
-            if verification.get("phase") in ("queued", "ready", "auto_solving", "awaiting_human", "awaiting_access", "checking"):
+        if outcome in ("paused", "stopped", "failed", "interrupted", "completed", "awaiting_login"):
+            if outcome == "completed" and verification.get("phase") == "queued":
+                ended = "分片已完成，无需打开验证窗口"
+                verification.update(phase="closed", requested=False, message=ended)
+                marker.payload_json = json.dumps(verification, ensure_ascii=False)
+                report(db, task, ended, "verification", shard=shard.shard_id)
+            elif verification.get("phase") in ("queued", "ready", "auto_solving", "awaiting_human", "awaiting_access", "checking"):
                 ended = "任务已暂停，验证会话已结束" if outcome == "paused" else "任务已退出，验证会话已结束"
                 verification.update(phase="closed", requested=False, message=message or ended)
                 marker.payload_json = json.dumps(verification, ensure_ascii=False)
@@ -1070,6 +1298,12 @@ class TaskRepository:
         if beat.seen_at < utcnow() - timedelta(seconds=25):
             raise ValueError("Worker 已离线，请等待实例恢复后操作")
         return beat
+
+    async def update_worker_environment(self, instance, environment):
+        async with self.write() as db:
+            beat = await db.get(m.RuntimeHeartbeat, instance)
+            beat.environment_json = json.dumps(environment)
+            beat.seen_at = utcnow()
 
     async def set_worker_accepting(self, instance, accepting):
         async with self.write() as db:
@@ -1141,6 +1375,7 @@ class TaskRepository:
                         "instance": beat.instance,
                         "online": online,
                         "accepting_tasks": beat.accepting_tasks,
+                        "browser_ready": browser_ready(json.loads(beat.environment_json) if beat.environment_json else None),
                         "seen_at": iso(beat.seen_at),
                         "started_at": iso(beat.started_at),
                         "hostname": beat.hostname,
@@ -1171,6 +1406,16 @@ class TaskRepository:
                     return "lost"
                 task = await db.get(m.CrawlerTask, shard.task_id)
                 task.heartbeat_at = shard.heartbeat_at = utcnow()
+                if not task.control_requested and task.platform in MANAGED_PLATFORMS:
+                    from .source_control import task_block
+                    if reason := running_block(task, shard) or await task_block(
+                            db, task, account_ids=[shard.account_id], check_budget=False, check_risk=False):
+                        task.last_error = reason
+                        task.error_code = "progress_timeout" if "进展" in reason else "authorization"
+                        task.control_requested, task.next_run_at = "pause", None
+                        report(db, task, task.last_error, "request_block", "warning", shard.shard_id)
+                        await self.aggregate(db, task)
+                        return "pause"
                 if shard.proxy_lease_id:
                     lease = await db.get(m.CrawlerProxyLease, shard.proxy_lease_id)
                     endpoint = await db.get(m.CrawlerProxyEndpoint, lease.endpoint_id)
@@ -1185,17 +1430,17 @@ class TaskRepository:
     async def runtime_health(self):
         await self.ensure_schema()
         async with self.sessions() as db:
-            rows = (
-                await db.execute(
-                    select(m.RuntimeHeartbeat.role, func.count())
-                    .where(
-                        m.RuntimeHeartbeat.role.in_(["scheduler", "worker"]),
-                        m.RuntimeHeartbeat.seen_at >= utcnow() - timedelta(seconds=25),
-                    )
-                    .group_by(m.RuntimeHeartbeat.role)
-                )
-            ).all()
-            return dict(rows)
+            rows = await db.scalars(select(m.RuntimeHeartbeat).where(
+                m.RuntimeHeartbeat.role.in_(["scheduler", "worker"]),
+                m.RuntimeHeartbeat.seen_at >= utcnow() - timedelta(seconds=25),
+            ))
+            counts = defaultdict(int)
+            for row in rows:
+                counts[row.role] += 1
+                if row.role == "worker" and row.accepting_tasks and row.environment_json:
+                    if browser_ready(json.loads(row.environment_json)):
+                        counts["browser_ready"] += 1
+            return dict(counts)
 
     async def reap_expired(self, timeout=30):
         async with self.write() as db:

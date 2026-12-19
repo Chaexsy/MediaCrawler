@@ -9,6 +9,7 @@ import {
 } from '@/lib/api'
 import api from '@/lib/api'
 import { AccountRisk, riskLabels } from './AccountRisk'
+import { Sources } from './SourceControl'
 import { errorText } from './TaskForm'
 
 const loginLabels: Record<string, string> = {
@@ -51,6 +52,8 @@ export function Accounts({
     onSuccess: (r) => openTask(r.data.task_id),
   })
   return (
+    <>
+    <Sources accounts={accounts} />
     <section className="task-panel">
       <div className="task-heading">
         <h2>账号中心</h2>
@@ -128,7 +131,9 @@ export function Accounts({
             <p>
               {caps.find((c) => c.platform === a.platform)?.label} ·{' '}
               {loginLabels[a.login_status] ?? a.login_status} · 失败 {a.failure_count} 次
+              {['xhs', 'dy', 'wb'].includes(a.platform) && (a.source_id ? ` · 来源 ${a.source_id.slice(0, 8)}` : ' · 待绑定授权')}
             </p>
+            {a.last_business_at && <p>最近成功业务响应 {new Date(a.last_business_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）</p>}
             <small>
               {riskLabels[a.risk_state] || a.risk_state} · {a.busy ? '使用中' : '空闲'} · 最近验证 {a.last_verified_at ? new Date(a.last_verified_at).toLocaleString() : '尚无记录'}
             </small>
@@ -159,6 +164,7 @@ export function Accounts({
         </article>
       ))}
     </section>
+    </>
   )
 }
 interface Endpoint {

@@ -465,9 +465,9 @@ class TieBaExtractor:
         result: List[TiebaNote] = []
         for post_selector in post_list:
             post_field_value: Dict = self.extract_data_field_value(post_selector)
-            if not post_field_value:
+            if not post_field_value or not post_field_value.get("id"):
                 continue
-            note_id = str(post_field_value.get("id"))
+            note_id = str(post_field_value["id"])
             user_selector = post_selector.xpath(f".//a[{self._class_contains('frs-author-name')}][1]")
             title = self._selector_text(post_selector, f".//a[{self._class_contains('j_th_tit')}][1]")
             if not title:
@@ -634,7 +634,7 @@ class TieBaExtractor:
         )
         for comment_ele in comment_ele_list:
             comment_value = self.extract_data_field_value(comment_ele)
-            if not comment_value:
+            if not comment_value or not comment_value.get("spid"):
                 continue
             comment_user_a_selector = comment_ele.xpath(
                 f"./a[{self._class_contains('j_user_card')} and {self._class_contains('lzl_p_p')}][1]"
@@ -642,7 +642,7 @@ class TieBaExtractor:
             content = utils.extract_text_from_html(
                 comment_ele.xpath(f".//span[{self._class_contains('lzl_content_main')}]").get(default=""))
             comment = TiebaComment(
-                comment_id=str(comment_value.get("spid")), content=content,
+                comment_id=str(comment_value["spid"]), content=content,
                 creator_hash=anonymize_user_id(self._absolute_url(comment_user_a_selector.xpath("./@href").get(default=""))),
                 user_nickname=mask_nickname(str(comment_value.get("showname") or "")),
                 publish_time=self._selector_text(comment_ele, f".//span[{self._class_contains('lzl_time')}]"),

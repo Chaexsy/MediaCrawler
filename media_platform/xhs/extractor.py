@@ -35,7 +35,7 @@ def extract_share_location(note_id: str, html: str) -> str:
     return extract_share_metadata(note_id, html).get("location", "")
 
 
-def extract_share_metadata(note_id: str, html: str) -> Dict:
+def extract_share_metadata(note_id: str, html: str, *, include_match=False) -> Dict:
     """Read public location fields only from the matching share-page note."""
     if not html or "__INITIAL_STATE__" not in html:
         return {}
@@ -52,7 +52,7 @@ def extract_share_metadata(note_id: str, html: str) -> Dict:
             state, _ = json.JSONDecoder().raw_decode(payload)
             note = state["noteData"]["data"]["noteData"]
             if note["noteId"] == note_id:
-                result = {}
+                result = {"_matched_note": True} if include_match else {}
                 poi = note.get("poi") or {}
                 label = poi.get("name") if isinstance(poi, dict) else ""
                 if isinstance(label, str) and label.strip():

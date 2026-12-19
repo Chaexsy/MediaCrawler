@@ -31,6 +31,7 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     INTERRUPTED = "interrupted"
+    ARCHIVED = "archived"
 
 
 class RecoveryPolicy(str, Enum):
@@ -53,11 +54,25 @@ class TaskCreateRequest(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict)
     content_limit: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT)
     comment_limit: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT)
+    comment_per_post: Optional[int] = Field(default=20, ge=1, le=MAX_API_LIMIT_COUNT, strict=True)
+    comment_per_round: Optional[int] = Field(default=None, ge=1, le=MAX_API_LIMIT_COUNT, strict=True)
+    savings_mode: Literal["observe", "apply"] = "observe"
+    refresh_budget: int = Field(default=0, ge=0, le=100, strict=True)
     enable_comments: bool = True
     enable_sub_comments: bool = False
     enable_media: bool = False
     start_page: int = Field(default=1, ge=1)
     request_interval: float = Field(default=5.0, ge=0.1, le=3600)
+    request_budget: Optional[int] = Field(default=None, ge=1, le=1_000_000, strict=True)
+    authorization_until: Optional[datetime] = None
+
+    @field_validator("authorization_until")
+    @classmethod
+    def authorization_timezone(cls, value):
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("授权截止时间需要指定时区")
+        return value
+
     headless: bool = False
     save_option: SaveDataOptionEnum = Field(
         default_factory=lambda: SaveDataOptionEnum(
@@ -133,9 +148,17 @@ class SwitchAccountRequest(BaseModel):
     expected_checkpoint_version: int = Field(ge=0)
 
 
+class LeadReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    version: int = Field(ge=0, strict=True)
+    status: Literal["pending", "verified", "resolved", "dismissed", "withdrawn"]
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class RiskReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["register", "clear"]
+    event_id: Optional[str] = Field(default=None, min_length=1, max_length=36)
     state: Literal["restricted", "access_check", "login_expired", "rate_limited", "verification"] = "restricted"
     note: str = Field(min_length=1, max_length=1000)
     restriction_until: Optional[datetime] = None
@@ -146,6 +169,35 @@ class RiskReviewRequest(BaseModel):
         if value and value.tzinfo is None:
             raise ValueError("限制期限必须包含时区")
         return value
+
+
+class SourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    platform: Literal["xhs", "dy", "wb"]
+    subject: str = Field(min_length=1, max_length=120)
+    application: str = Field(min_length=1, max_length=120)
+    purpose: str = Field(min_length=1, max_length=255)
+    evidence: str = Field(min_length=1, max_length=255)
+    retention: str = Field(min_length=1, max_length=255)
+    display_scope: str = Field(min_length=1, max_length=255)
+    operations: list[Literal["login", "search", "detail", "creator", "comments", "sub_comments",
+                             "metadata", "media", "schedule"]] = Field(min_length=1, max_length=9)
+    account_ids: list[UUID] = Field(max_length=500)
+    expires_at: datetime
+    enabled: bool = False
+    daily_budget: int = Field(ge=1, le=100_000_000, strict=True)
+    version: Optional[int] = Field(default=None, ge=1)
+    reset_metadata: bool = False
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if self.expires_at.utcoffset() is None:
+            raise ValueError("授权到期时间需要时区")
+        if "sub_comments" in self.operations and "comments" not in self.operations:
+            raise ValueError("回复需要评论授权")
+        if "metadata" in self.operations and self.platform != "xhs":
+            raise ValueError("地点补查仅适用于小红书")
+        return self
 
 
 class TaskActionRequest(BaseModel):
@@ -176,6 +228,15 @@ class TaskResponse(BaseModel):
     schedule_interval_minutes: Optional[int] = None
     next_run_at: Optional[str] = None
     run_number: int = 0
+    request_budget: Optional[int] = None
+    requests_used: int = 0
+    statistics_complete: Optional[bool] = None
+    refresh_used: int = 0
+    round_comments: int = 0
+    error_code: Optional[str] = None
+    last_page_at: Optional[str] = None
+    source_block: Optional[str] = None
+    authorization_until: Optional[str] = None
     total_quota: Optional[int] = None
     total_comment_quota: Optional[int] = None
     content_count: int = 0
@@ -252,6 +313,8 @@ class AccountUpdateRequest(BaseModel):
 
 class AccountResponse(BaseModel):
     account_id: str
+    source_id: Optional[str] = None
+    last_business_at: Optional[str] = None
     name: str
     platform: str
     login_type: str
@@ -262,6 +325,7 @@ class AccountResponse(BaseModel):
     needs_attention: bool = False
     risk_state: str = "clear"
     risk_reason: Optional[str] = None
+    cooldown_until: Optional[str] = None
     restriction_until: Optional[str] = None
     risk_updated_at: Optional[str] = None
     busy: bool = False

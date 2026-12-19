@@ -56,6 +56,10 @@ export function TaskForm({
     queryFn: async () => (await api.get('/config/task-options')).data,
   })
   const [platform, setPlatform] = useState(initial?.platform || 'xhs')
+  const managed = ['xhs', 'dy', 'wb'].includes(platform)
+  const authorization = initial?.authorization_until
+    ? new Date(Date.parse(initial.authorization_until) + 8 * 3600_000).toISOString().slice(0, 19)
+    : ''
   const [scheduled, setScheduled] = useState(!!initial?.schedule_interval_minutes)
   const [mode, setMode] = useState(initial?.crawler_type || 'search')
   const [comments, setComments] = useState(
@@ -75,16 +79,15 @@ export function TaskForm({
     : undefined
   const [city, setCity] = useState<CityChoice | undefined>(initialCity)
   const legacyDates = !!(initial?.filters.date_from || initial?.filters.date_to)
-  const [period, setPeriod] = useState(
-    String(
-      initial?.filters.published_within ||
-        (legacyDates
-          ? 'legacy'
-          : initial?.filters.time_range === '0'
-            ? ''
-            : initial?.filters.time_range || ''),
-    ),
+  const initialPeriod = String(
+    initial?.filters.published_within ||
+      (legacyDates
+        ? 'legacy'
+        : initial?.filters.time_range === '0'
+          ? ''
+          : initial?.filters.time_range || ''),
   )
+  const [period, setPeriod] = useState(initialPeriod)
   const save = useMutation({
     mutationFn: (cfg: TaskCreatePayload) =>
       initial
@@ -122,15 +125,24 @@ export function TaskForm({
                 .split(/[,，\n]/)
                 .map((s) => s.trim())
                 .filter(Boolean)
+        // An older task may omit the defaults and keyword groups shown by this form.
+        const keepFilters = initial && mode === initial.crawler_type &&
+          period === initialPeriod && city?.name === initialCity?.name && city?.code === initialCity?.code &&
+          operator === (initial.filters.keyword_operator || 'any') &&
+          JSON.stringify(groups) === JSON.stringify(initialKeywordGroups(initial)) &&
+          fields.every((field) => str(field.key) === String(initial.filters[field.key] ?? field.values[0]?.value ?? ''))
+        const selected = data.getAll('account').map(String)
+        const keepAccountOrder = initial && initial.account_ids.length === selected.length &&
+          initial.account_ids.every((id) => selected.includes(id))
         save.mutate({
           name: str('name').trim(),
           platform,
           crawler_type: mode,
           login_type: initial?.login_type || 'qrcode',
           targets,
-          account_ids: data.getAll('account').map(String),
+          account_ids: keepAccountOrder ? initial.account_ids : selected,
           proxy_pool_id: str('proxy') || null,
-          filters: {
+          filters: keepFilters ? initial.filters : {
             ...Object.fromEntries(fields.map((f) => [f.key, str(f.key)])),
             ...(mode === 'search'
               ? {
@@ -169,6 +181,16 @@ export function TaskForm({
           enable_media: data.has('media'),
           start_page: Number(str('page') || 1),
           request_interval: Number(str('interval')),
+          ...(managed && {
+            request_budget: str('request_budget') ? Number(str('request_budget')) : null,
+            comment_per_post: Number(str('comment_per_post')) || null,
+            comment_per_round: Number(str('comment_per_round')) || null,
+            savings_mode: str('savings_mode') === 'apply' ? 'apply' as const : 'observe' as const,
+            refresh_budget: Number(str('refresh_budget') || 0),
+            authorization_until: str('authorization_until')
+              ? new Date(`${str('authorization_until')}+08:00`).toISOString()
+              : null,
+          }),
           headless: data.has('headless'),
           save_option: str('storage'),
           recovery_policy: str('recovery'),
@@ -320,11 +342,11 @@ export function TaskForm({
                   value={a.account_id}
                   defaultChecked={initial?.account_ids.includes(a.account_id)}
                 />
-                {a.name}
+                {a.name}{managed && !a.source_id && '（待绑定授权）'}
               </label>
             ))}
           <small>未选择时，为此任务创建独立扫码账号。</small>
-          <small>选择一个账号即可供全部关键词分片依次使用，并复用登录态。</small>
+          <small>{managed ? '开始前需在账号中心绑定来源授权，同一来源的账号共享每日额度。' : '一个账号可供全部关键词分片依次使用。'}</small>
         </div>
       </fieldset>
       <div className="task-grid">
@@ -384,7 +406,7 @@ export function TaskForm({
           />
         </label>
         <label>
-          任务评论上限
+          任务累计评论上限
           <input
             type="number"
             name="comments"
@@ -418,6 +440,43 @@ export function TaskForm({
             required
           />
         </label>
+        {managed && <>
+          <label>
+            每帖每轮评论上限
+            <input type="number" name="comment_per_post" min="1" max="10000" placeholder="沿用任务上限"
+              defaultValue={initial ? initial.storage.comment_per_post ?? '' : 20} />
+          </label>
+          <label>
+            每轮评论总上限
+            <input type="number" name="comment_per_round" min="1" max="10000" placeholder="沿用任务上限"
+              defaultValue={initial?.storage.comment_per_round ?? ''} />
+            <small>评论和回复合计，按各项剩余额度中最小值执行。</small>
+          </label>
+          {mode !== 'detail' && (platform !== 'dy' || mode === 'creator') && <label>
+            {platform === 'xhs' ? '详情去重与地点补查' : '跨任务详情复用'}
+            <select name="savings_mode" defaultValue={initial?.storage.savings_mode || 'observe'}>
+              <option value="observe">先观察 · 记录预计可省请求</option>
+              <option value="apply">实际节省 · 复用同授权来源的有效详情</option>
+            </select>
+            <small>跨任务复用期为 6 小时。{platform === 'xhs' && '地点补查需单独授权。'}</small>
+          </label>}
+          {mode !== 'detail' && <label>
+            每轮状态刷新请求上限
+            <input type="number" name="refresh_budget" min="0" max="100" required defaultValue={initial?.storage.refresh_budget ?? 0} />
+            <small>0 关闭。刷新超过 6 小时的未结线索，计入任务及来源额度。{platform === 'xhs' && '仅检查本页再次命中的笔记。'}</small>
+          </label>}
+          <label>
+            每轮业务请求上限
+            <input type="number" name="request_budget" min="1" max="1000000"
+              placeholder="留空表示不限" defaultValue={initial?.request_budget ?? ''} />
+            <small>含重试、人工复核及媒体请求。当前轮已用 {initial?.requests_used ?? 0} 次。</small>
+          </label>
+          <label>
+            任务截止时间（北京时间）
+            <input type="datetime-local" name="authorization_until" step="1" defaultValue={authorization} />
+            <small>与来源授权取较早期限，到期自动暂停。</small>
+          </label>
+        </>}
       </div>
       <div className="task-checks">
         <label>
@@ -445,7 +504,7 @@ export function TaskForm({
               name="media"
               defaultChecked={initial?.storage.enable_media}
             />
-            下载媒体
+            {managed ? '保存新增内容图片及视频首帧或封面' : '下载媒体'}
           </label>
         )}
         {['xhs', 'dy', 'wb'].includes(platform) ? <p>使用统一有界面 Chromium · 1280×800 · zh-CN · Asia/Shanghai</p> : (
@@ -464,7 +523,7 @@ export function TaskForm({
       )}
       {initial && (
         <p className="notice">
-          仅修改内容上限会保留分片统计。放宽已达到的上限后，任务等待手动继续，重新分页并自动去重。修改其他配置后任务回到草稿，保留已采集数据，从配置的起始页执行。
+          仅修改内容上限、请求预算或授权截止时间会保留分片统计和本轮请求计数。放宽已达到的内容上限后，任务等待手动继续并重新分页。修改其他配置后任务回到草稿，保留已采集数据，从配置的起始页执行。
         </p>
       )}
       <div className="form-footer">

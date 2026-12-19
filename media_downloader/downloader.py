@@ -40,6 +40,7 @@ import random
 import re
 import shutil
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
@@ -47,6 +48,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from tools.httpx_util import make_async_client
+from tools.platform_errors import PlatformAccessError
 
 from .ffmpeg import merge_audio_video
 from .paths import (
@@ -136,6 +138,7 @@ class MediaDownloader:
         max_candidates: int = 3,
         base_dir: Optional[Path] = None,
         overwrite: bool = False,
+        request_guard=None,
     ) -> None:
         self.platform = platform
         self.proxy = proxy
@@ -148,6 +151,7 @@ class MediaDownloader:
         self.max_candidates = max(1, max_candidates)
         self._base_dir = Path(base_dir) if base_dir is not None else None
         self.overwrite = overwrite
+        self.request_guard = request_guard
 
     # ------------------------------------------------------------------ 对外 API
 
@@ -166,7 +170,7 @@ class MediaDownloader:
             return []
         downloaded: list[Path] = []
         async with make_async_client(
-            proxy=self.proxy, follow_redirects=True, timeout=self.timeout
+            proxy=self.proxy, follow_redirects=True, timeout=self.timeout, trust_env=self.request_guard is None
         ) as client:
             for item in items:
                 path = await self.download(item, client=client)
@@ -181,7 +185,7 @@ class MediaDownloader:
         return downloaded
 
     async def download(self, item: MediaItem, client: Optional[httpx.AsyncClient] = None) -> Optional[Path]:
-        """下载单个媒体；成功返回最终路径，失败返回 None（不抛异常）。
+        """下载单个媒体，成功返回最终路径，普通下载失败返回 None，托管访问限制向上传递。
 
         续传的作用范围是"本次调用内的重试"：``.part`` 片段带进程号，
         且媒体直链的签名通常跨运行就失效，因此不承诺跨进程续传。
@@ -200,10 +204,12 @@ class MediaDownloader:
             if client is not None:
                 return await self._download_item(client, item)
             async with make_async_client(
-                proxy=self.proxy, follow_redirects=True, timeout=self.timeout
+                proxy=self.proxy, follow_redirects=True, timeout=self.timeout, trust_env=self.request_guard is None
             ) as own_client:
                 return await self._download_item(own_client, item)
-        except Exception as exc:  # 兜底：任何异常都不能打断爬虫
+        except PlatformAccessError:
+            raise
+        except Exception as exc:
             logger.error("[download] 下载失败 %s: %s", redact_url(item.url), exc)
             return None
 
@@ -385,26 +391,31 @@ class MediaDownloader:
     ) -> Optional[str]:
         """带指数退避重试的单文件抓取，返回 Content-Type"""
         last_error: Optional[Exception] = None
-        for attempt in range(self.max_retries + 1):
+        retries = min(self.max_retries, 2) if self.request_guard else self.max_retries
+        for attempt in range(retries + 1):
             try:
                 return await self._fetch_once(client, item, url, part_path)
-            except MediaFatalError:
+            except (MediaFatalError, PlatformAccessError):
                 raise
             # httpx.InvalidURL 不是 HTTPError 的子类（它是 Exception 的直接子类），
             # 漏掉它会让一个畸形地址直接终止整条候选回退链
             except (MediaRetryableError, httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
                 last_error = exc
-                if attempt < self.max_retries:
-                    delay = self._retry_delay(attempt)
+                if attempt < retries:
+                    delay = (5, 15)[attempt] if self.request_guard else self._retry_delay(attempt)
                     logger.warning(
                         "[download] 第 %d/%d 次重试 %s（%.1fs 后）: %s",
                         attempt + 1,
-                        self.max_retries,
+                        retries,
                         redact_url(url),
                         delay,
                         exc,
                     )
-                    await asyncio.sleep(delay)
+                    if self.request_guard:
+                        from tools.request_guard import interruptible_wait
+                        await interruptible_wait(delay)
+                    else:
+                        await asyncio.sleep(delay)
         if last_error is None:
             raise MediaRetryableError("未知错误")
         # 部分网络异常的 str() 为空，带上类型名才有排查线索
@@ -414,6 +425,34 @@ class MediaDownloader:
         """指数退避 + full jitter，避免多个任务同步重试"""
         ceiling = min(self.retry_base_delay * (2**attempt), self.retry_max_delay)
         return random.uniform(0, ceiling)
+
+    @asynccontextmanager
+    async def _stream(self, client, url, headers, *, images_only=False):
+        if images_only:
+            from .still_images import image_url
+            if not self.request_guard:
+                raise MediaFatalError("图片请求缺少任务授权")
+        if not self.request_guard:
+            async with client.stream("GET", url, headers=headers) as response:
+                yield response
+            return
+        async with self.request_guard.lock:
+            request = client.build_request("GET", url, headers=headers)
+            # Use HTTPX's prepared redirect request, but admit each hop separately.
+            for _ in range(client.max_redirects + 1):
+                if images_only and not image_url(self.platform, str(request.url)):
+                    raise MediaFatalError("无效的图片地址")
+                await self.request_guard.before_request(self.platform, "media")
+                response = await client.send(request, stream=True, follow_redirects=False)
+                try:
+                    await self.request_guard.check_auxiliary_status(response.status_code, response.headers)
+                    if response.next_request is None:
+                        yield response
+                        return
+                    request = response.next_request
+                finally:
+                    await response.aclose()
+            raise MediaFatalError("媒体重定向次数超出上限")
 
     async def _fetch_once(
         self,
@@ -433,7 +472,7 @@ class MediaDownloader:
         if resume_from > 0:
             headers["Range"] = f"bytes={resume_from}-"
 
-        async with client.stream("GET", url, headers=headers) as response:
+        async with self._stream(client, url, headers) as response:
             status = response.status_code
             if status in self.FATAL_STATUS_CODES:
                 raise MediaFatalError(f"HTTP {status}")

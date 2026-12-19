@@ -122,6 +122,12 @@ export interface TaskRecord {
   config_fingerprint: string
   login_type: string
   storage: {
+    comment_per_post?: number
+    comment_per_round?: number
+    savings_mode?: 'observe' | 'apply'
+    refresh_budget?: number
+    rotation_pairs?: string[][]
+    rotation_index?: number
     enable_comments: boolean
     enable_sub_comments: boolean
     enable_media: boolean
@@ -136,8 +142,9 @@ export interface TaskRecord {
     target: string
     status: string
     current_page: number
+    next_run_at: string | null
     attempts: number
-    skip_reason: 'content_limit' | 'not_executed' | null
+    skip_reason: 'content_limit' | 'not_executed' | 'rotation' | null
     reauth_requested: boolean
     reauth_verified_at: string | null
     verification: {
@@ -188,6 +195,15 @@ export interface TaskRecord {
   schedule_interval_minutes: number | null
   next_run_at: string | null
   run_number: number
+  request_budget: number | null
+  requests_used: number
+  statistics_complete: boolean | null
+  refresh_used: number
+  source_block: string | null
+  error_code: string | null
+  last_page_at: string | null
+  round_comments: number
+  authorization_until: string | null
   last_error: string | null
   started_at: string | null
   finished_at: string | null
@@ -196,6 +212,8 @@ export interface TaskRecord {
 }
 
 export interface TaskCreatePayload {
+  request_budget?: number | null
+  authorization_until?: string | null
   schedule_interval_minutes?: number | null
   name: string
   platform: string
@@ -207,6 +225,10 @@ export interface TaskCreatePayload {
   filters: Record<string, unknown>
   content_limit?: number | null
   comment_limit?: number | null
+  comment_per_post?: number | null
+  comment_per_round?: number | null
+  savings_mode?: 'observe' | 'apply'
+  refresh_budget?: number
   enable_comments: boolean
   enable_sub_comments: boolean
   enable_media: boolean
@@ -231,6 +253,9 @@ export interface Capability {
 }
 
 export interface AccountRecord {
+  source_id: string | null
+  last_business_at: string | null
+  cooldown_until: string | null
   risk_state: string
   risk_reason: string | null
   restriction_until: string | null
@@ -318,6 +343,7 @@ export interface WorkerRecord {
   instance: string
   online: boolean
   accepting_tasks: boolean
+  browser_ready: boolean
   seen_at: string
   started_at: string | null
   hostname: string | null

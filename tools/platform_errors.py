@@ -2,6 +2,54 @@
 from httpx import RequestError
 
 
+PLATFORM_LABELS = {
+    "xhs": "小红书",
+    "dy": "抖音",
+    "wb": "微博",
+}
+
+
+def browser_transport_message(platform, error):
+    """Convert a browser navigation error into a safe, actionable message.
+
+    Playwright includes an internal ``zones.py`` frame in its traceback. That
+    frame is an implementation detail and does not tell the operator whether
+    the platform page was reachable. Keep the public message limited to a
+    stable category and the affected platform.
+    """
+    label = PLATFORM_LABELS.get(platform, platform or "平台")
+    text = str(error).lower()
+    if "executable doesn't exist" in text or "browsertype.launch" in text:
+        detail = "浏览器启动失败，请检查 Playwright 浏览器安装"
+        category = "browser"
+    elif "err_connection_reset" in text or "connection reset" in text or "recv failure" in text:
+        detail = "页面连接被远端重置，请检查网络出口或平台可用性"
+        category = "connection_reset"
+    elif "err_connection_timed_out" in text or "err_timed_out" in text or "timeout" in text:
+        detail = "页面连接超时，请检查网络出口或平台可用性"
+        category = "connection_timeout"
+    elif "err_name_not_resolved" in text or "could not resolve host" in text:
+        detail = "页面域名解析失败，请检查 DNS 配置"
+        category = "dns"
+    elif "err_proxy_connection_failed" in text or "err_tunnel_connection_failed" in text:
+        detail = "代理连接失败，请检查代理配置"
+        category = "proxy"
+    else:
+        detail = "页面导航失败，请检查网络出口或平台可用性"
+        category = "navigation"
+    return f"{label}{detail}", category
+
+
+class PlatformTransportError(RequestError):
+    """A browser transport failure with a credential-free public diagnosis."""
+
+    def __init__(self, message, *, platform, category):
+        super().__init__(message)
+        self.platform = platform
+        self.category = category
+        self.public_reason = message
+
+
 class SessionTargetUnavailable(RequestError):
     """The new account could not obtain a target's session-bound access metadata."""
 

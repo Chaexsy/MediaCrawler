@@ -6,17 +6,19 @@ import re
 import sys
 from pathlib import Path
 
+from playwright.async_api import Error as PlaywrightError
 from sqlalchemy import select
 from database.models import XhsNote
 
 from database import task_mapping as ctx
 from api.services.task_profile import ProfileBusy, locked_profile
-from api.services.task_errors import INTERFACES, PUBLIC_RESPONSE_ERRORS, current_operation
+from api.services.task_errors import INTERFACES, current_operation, is_public_diagnostic
 from api.services.secrets import decrypt_secret
 from api.services.task_store import get_task_repository
 from database import task_models as m
 from database.raw_archive import RawArchiveError
 from database.raw_archive import collection_context
+from tools.platform_errors import PlatformTransportError, browser_transport_message
 
 
 async def main():
@@ -155,10 +157,21 @@ async def run_with_diagnostics():
         await main()
     except BaseException as exc:
         # Read the asyncio context here, before run() restores the caller's context.
+        transformed = False
+        if isinstance(exc, PlaywrightError):
+            import config
+
+            message, category = browser_transport_message(config.PLATFORM, exc)
+            exc = PlatformTransportError(message, platform=config.PLATFORM, category=category)
+            transformed = True
         operation = current_operation.get()
-        reason = str(exc) if type(exc).__name__ == "DataFetchError" else ""
+        reason = getattr(exc, "public_reason", "")
+        if not reason and type(exc).__name__ == "DataFetchError":
+            reason = str(exc)
         print("TASK_CONTEXT", operation if operation in INTERFACES else "unknown",
-              reason if reason in PUBLIC_RESPONSE_ERRORS else "", flush=True)
+              reason if is_public_diagnostic(reason) else "", flush=True)
+        if transformed:
+            raise exc from None
         raise
 
 
@@ -203,7 +216,7 @@ def run():
                 return 25
             if "within" in str(exc):
                 return 26
-            if "could not be loaded" in str(exc):
+            if "could not be loaded" in str(exc) or "二维码未加载" in str(exc):
                 return 27
         if type(exc).__name__ == "AuthenticationError":
             return 21

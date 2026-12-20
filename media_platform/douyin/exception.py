@@ -21,6 +21,10 @@
 from httpx import RequestError
 
 
+class LoginError(RuntimeError):
+    """抖音登录页面未能完成二维码登录。"""
+
+
 class DataFetchError(RequestError):
     """something error when fetch"""
 

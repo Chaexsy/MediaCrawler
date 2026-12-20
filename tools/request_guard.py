@@ -9,13 +9,21 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from playwright.async_api import Error as PlaywrightError
 from sqlalchemy import select, update
 import config
 from database import task_mapping as ctx, task_models as m, raw_archive, lead_state
 from api.services.task_store import get_task_repository, report, utcnow
 from api.services.task_errors import current_operation
 from api.services import account_risk, source_control
-from tools.platform_errors import AuthenticationError, PlatformAccessError, VerificationRequiredError, RateLimitError
+from tools.platform_errors import (
+    AuthenticationError,
+    PlatformAccessError,
+    PlatformTransportError,
+    RateLimitError,
+    VerificationRequiredError,
+    browser_transport_message,
+)
 
 manual_confirmation = ContextVar("manual_confirmation", default=False)
 
@@ -390,14 +398,36 @@ class RequestGuard:
 
 
 async def guarded_navigation(page, url, platform, **kwargs):
-    if not ctx.active():
-        return await page.goto(url, **kwargs)
     guard = RequestGuard()
-    await guard.before_request(platform, "navigation")
-    response = await page.goto(url, **kwargs)
-    if response and isinstance(response.status, int):
-        await guard.check_auxiliary_status(response.status, response.headers)
-    return response
+    active = ctx.active()
+    attempts = 3 if active else 1
+    waits = (5, 15)
+    for attempt in range(attempts):
+        if active:
+            await guard.before_request(platform, "navigation")
+        try:
+            response = await page.goto(url, **kwargs)
+        except PlaywrightError as exc:
+            if attempt + 1 < attempts and any(
+                marker in str(exc).lower()
+                for marker in (
+                    "err_connection_reset",
+                    "connection reset",
+                    "recv failure",
+                    "err_connection_timed_out",
+                    "err_timed_out",
+                    "err_name_not_resolved",
+                    "err_network_changed",
+                    "err_internet_disconnected",
+                )
+            ):
+                await interruptible_wait(waits[attempt])
+                continue
+            message, category = browser_transport_message(platform, exc)
+            raise PlatformTransportError(message, platform=platform, category=category) from exc
+        if response and isinstance(response.status, int):
+            await guard.check_auxiliary_status(response.status, response.headers)
+        return response
 
 
 async def human_review(client, operation, event_id, *, target_url=None, message=None):

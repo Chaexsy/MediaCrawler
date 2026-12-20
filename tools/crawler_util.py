@@ -43,26 +43,35 @@ from . import utils
 from .httpx_util import make_async_client
 
 
-async def find_login_qrcode(page: Page, selector: str) -> str:
+async def find_login_qrcode(page: Page, selector: str, *, timeout: int = 30000) -> str:
     """find login qrcode image from target selector"""
     try:
         elements = await page.wait_for_selector(
             selector=selector,
+            state="visible",
+            timeout=timeout,
         )
-        login_qrcode_img = str(await elements.get_property("src"))  # type: ignore
+        login_qrcode_img = await elements.get_attribute("src")  # type: ignore
+        if not login_qrcode_img:
+            source = await elements.get_property("src")  # type: ignore
+            login_qrcode_img = await source.json_value() if source else None
+        if not login_qrcode_img:
+            # Some platform versions render the QR image from a blob URL. A
+            # screenshot keeps the login path independent of that URL format.
+            image_data = await elements.screenshot()  # type: ignore
+            return base64.b64encode(image_data).decode("utf-8")
         if "http://" in login_qrcode_img or "https://" in login_qrcode_img:
             async with make_async_client(follow_redirects=True) as client:
-                utils.logger.info(f"[find_login_qrcode] get qrcode by url:{login_qrcode_img}")
                 resp = await client.get(login_qrcode_img, headers={"User-Agent": get_user_agent()})
                 if resp.status_code == 200:
                     image_data = resp.content
                     base64_image = base64.b64encode(image_data).decode('utf-8')
                     return base64_image
-                raise Exception(f"fetch login image url failed, response message:{resp.text}")
+                return ""
         return login_qrcode_img
 
     except Exception as e:
-        print(e)
+        utils.logger.warning("[find_login_qrcode] unable to read QR image: %s", type(e).__name__)
         return ""
 
 

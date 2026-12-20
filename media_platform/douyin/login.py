@@ -19,7 +19,6 @@
 
 
 import asyncio
-import functools
 import sys
 from typing import Optional
 
@@ -32,6 +31,8 @@ import config
 from base.base_crawler import AbstractLogin
 from cache.cache_factory import CacheFactory
 from tools import utils
+
+from .exception import LoginError
 
 
 class DouYinLogin(AbstractLogin):
@@ -126,17 +127,28 @@ class DouYinLogin(AbstractLogin):
 
     async def login_by_qrcode(self):
         utils.logger.info("[DouYinLogin.login_by_qrcode] Begin login douyin by qrcode...")
-        qrcode_img_selector = "xpath=//div[@id='animate_qrcode_container']//img"
-        base64_qrcode_img = await utils.find_login_qrcode(
-            self.context_page,
-            selector=qrcode_img_selector
+        # Douyin has used both the animated container and a plain image in the
+        # login dialog. Try the compatible selectors after the page is ready so
+        # a slow QR render does not become a false "QR code unavailable" error.
+        qrcode_img_selectors = (
+            "xpath=//div[@id='animate_qrcode_container']//img",
+            "#animate_qrcode_container img",
+            "img[alt*='二维码']",
+            "img[aria-label*='二维码']",
         )
+        base64_qrcode_img = ""
+        for selector in qrcode_img_selectors:
+            base64_qrcode_img = await utils.find_login_qrcode(
+                self.context_page,
+                selector=selector,
+                timeout=15000,
+            )
+            if base64_qrcode_img:
+                break
         if not base64_qrcode_img:
-            utils.logger.info("[DouYinLogin.login_by_qrcode] login qrcode not found please confirm ...")
-            sys.exit()
+            raise LoginError("抖音登录二维码未加载，请检查网络出口或重试")
 
-        partial_show_qrcode = functools.partial(utils.show_qrcode, base64_qrcode_img)
-        asyncio.get_running_loop().run_in_executor(executor=None, func=partial_show_qrcode)
+        await asyncio.to_thread(utils.show_qrcode, base64_qrcode_img)
         await asyncio.sleep(2)
 
     async def login_by_mobile(self):

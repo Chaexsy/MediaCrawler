@@ -39,6 +39,23 @@ PUBLIC_RESPONSE_ERRORS = frozenset({
     "微博详情与目标不匹配", "作者响应缺少微博列表",
 })
 
+PUBLIC_TRANSPORT_ERRORS = frozenset({
+    f"{label}{detail}"
+    for label in ("小红书", "抖音", "微博")
+    for detail in (
+        "页面连接被远端重置，请检查网络出口或平台可用性",
+        "页面连接超时，请检查网络出口或平台可用性",
+        "页面域名解析失败，请检查 DNS 配置",
+        "代理连接失败，请检查代理配置",
+        "页面导航失败，请检查网络出口或平台可用性",
+        "浏览器启动失败，请检查 Playwright 浏览器安装",
+    )
+})
+
+
+def is_public_diagnostic(value):
+    return value in PUBLIC_RESPONSE_ERRORS or value in PUBLIC_TRANSPORT_ERRORS
+
 
 def safe_label(value):
     # Task names and search targets are operator input. Never put a share URL or credentials in chat.

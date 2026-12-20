@@ -12,7 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 from database import task_models as m
-from .task_errors import GENERIC_RESPONSE_ERROR, INTERFACES, PUBLIC_RESPONSE_ERRORS
+from .task_errors import GENERIC_RESPONSE_ERROR, INTERFACES, is_public_diagnostic
 from .task_store import get_task_repository
 
 
@@ -226,7 +226,7 @@ class TaskService:
                         if line.startswith("TASK_CONTEXT "):
                             category, _, reason = line.removeprefix("TASK_CONTEXT ").partition(" ")
                             operation = category if category in INTERFACES else None
-                            response_error = reason if reason in PUBLIC_RESPONSE_ERRORS else None
+                            response_error = reason if is_public_diagnostic(reason) else None
                         elif re.fullmatch(r"TASK_ERROR [\w]+ [\w.]+ \d+", line):
                             diagnostic = line.removeprefix("TASK_ERROR ")
 
@@ -281,7 +281,7 @@ class TaskService:
                 41: ("risk_wait", "等待同一任务的风险事件处理完成"),
                 42: ("paused", "来源今日共享请求预算已用完，北京时间次日零点后可手动继续"),
                 43: ("failed", "原始响应归档失败，请检查存储后重试"),
-                44: ("failed", "平台网络或服务请求失败，已保留最后成功断点"),
+                44: ("failed", response_error or "平台网络或服务请求失败，已保留最后成功断点"),
                 45: ("paused", "图片存储空间不足"),
                 46: ("paused", "MinIO 图片上传或校验失败，请检查存储服务后继续，已保存图片进度"),
                 47: ("paused", "图片下载重试失败，已保存图片进度，请检查网络后继续"),

@@ -231,7 +231,9 @@ async def detail_history(ids):
             model.add_ts).where(getattr(model, key).in_(ids)))).all()
         now = time.time_ns() // 1000
         closed = {row.identity for row in rows if row.withdrawn or row.lead_status not in lead_state.OPEN_STATES}
-        cached = {row.identity for row in rows if lead_state.reusable(row, source, now)}
+        from api.services.source_control import permits
+        can_reuse = permits(await db.get(m.CrawlerAccount, shard.account_id), "detail")
+        cached = {row.identity for row in rows if can_reuse and lead_state.reusable(row, source, now)}
         hits = await lead_state.query_hits(db, task, shard, ids)
         for identity in known.intersection(hits):
             hits[identity].admitted = True
@@ -313,7 +315,7 @@ async def allow_metadata(note, missing_place):
         return False
     if not active():
         return True
-    from api.services.source_control import METADATA_MISS_LIMIT, increment, usage_key, used_today
+    from api.services.source_control import METADATA_MISS_LIMIT, account_block, increment, usage_key
     from config.task_filters import rejection_reason
 
     async with ownership() as (db, task, shard):
@@ -321,8 +323,7 @@ async def allow_metadata(note, missing_place):
         source = await db.get(m.CrawlerSource, account.source_id)
         now = utcnow()
         key = usage_key(task, shard, source, "metadata", now)
-        if ("metadata" not in json.loads(source.operations_json) or source.metadata_misses >= METADATA_MISS_LIMIT
-                or used_today(source, now) >= source.daily_budget
+        if (account_block(account, source, task.platform, {"metadata"}, now) or source.metadata_misses >= METADATA_MISS_LIMIT
                 or task.request_budget is not None and task.requests_used >= task.request_budget):
             await increment(db, key, skipped=1)
             return False
@@ -381,7 +382,7 @@ async def save(platform, item, comment=False, *, reuse=False):
             hits = await lead_state.query_hits(db, task, shard, [business_id])
             hit = hits.get(business_id)
             if reuse:
-                source = await lead_state.grant(db, task, shard)
+                source = await lead_state.grant(db, task, shard, operation="detail")
                 if not lead_state.reusable(row, source, time.time_ns() // 1000):
                     return None
                 from api.services.source_control import increment, usage_key
@@ -483,7 +484,7 @@ async def save_unversioned(db, platform, model, key, business_id, item):
 
     values = {
         k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
-        for k, v in item.items() if k in model.__table__.c and k not in ("id", "add_ts")
+        for k, v in item.items() if k in model.__table__.c and k not in ("id", "add_ts") and not k.startswith("bird_")
     }
     values["last_modify_ts"] = int(time.time() * 1000)
     row = await db.scalar(select(model).where(getattr(model, key) == business_id))
@@ -506,12 +507,21 @@ async def save_unversioned(db, platform, model, key, business_id, item):
     return row
 
 
-async def login_state(verified):
+async def login_state(verified, *, nickname=None):
     if not active():
         return False
     async with ownership() as (db, task, shard):
         account = await db.get(m.CrawlerAccount, shard.account_id)
         if verified:
+            from database.account_names import refresh_name
+            if shard.status == "awaiting_login" and task.error_code == "login_expired" and not json.loads(task.risk_event_ids_json):
+                task.error_code = task.last_error = shard.last_error = None
+            if shard.status == "awaiting_login" and task.purpose != "health":
+                account.last_login_at = utcnow()
+            if isinstance(nickname, str) and nickname.strip() and nickname.strip() != account.nickname:
+                account.nickname = nickname.strip()[:255]
+                await refresh_name(db, account)
+            account.login_required = False
             shard.last_progress_at = utcnow()
             account.login_status, account.needs_attention, account.last_verified_at = (
                 "verified",
@@ -533,6 +543,17 @@ async def login_state(verified):
         else:
             if task.purpose == "health":
                 raise BoundaryExit("awaiting_login")
+            if task.purpose == "crawl" and account.login_status == "verified" and not json.loads(task.risk_event_ids_json):
+                from api.services.task_errors import failure_context
+                from api.services.task_notice import enqueue
+
+                reauth = await db.scalar(select(m.CrawlerCheckpoint).where(
+                    m.CrawlerCheckpoint.shard_id == shard.shard_id,
+                    m.CrawlerCheckpoint.scope == scope_key("reauth", "")))
+                if not reauth or not json.loads(reauth.payload_json).get("requested"):
+                    task.error_code = "login_expired"
+                    task.last_error = shard.last_error = failure_context(task, shard, "登录失效，请重新扫码", "login")
+                    enqueue(db, task, shard, "login_expired", operation="login")
             account.login_status = shard.status = task.status = "awaiting_login"
         report(
             db,

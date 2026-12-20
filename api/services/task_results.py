@@ -48,15 +48,22 @@ def group_identical_posts(query, table, fields):
 
 
 def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard_id=None, province=None, city=None,
-              lead_status=None, deduplicate=False):
+              lead_status=None, deduplicate=False, bird_category=None, bird_review=None, priority_first=False,
+              bird_reward=None):
     model, comments, content_key = RESULT_TABLES[platform]
     comment = kind == "comments"
     table = comments if comment else model
     if kind == "dynamics":
         table = r.BilibiliUpDynamic
-    internal = lead_state.PRIVATE_FIELDS | {"xsec_token"}
+    internal = lead_state.PRIVATE_FIELDS | {"xsec_token", "bird_input_hash", "bird_checked_ts"}
     fields = [col for col in table.__table__.columns if col.key not in internal]
     query = select(*fields)
+    if bird_category:
+        query = query.where(table.bird_category == bird_category)
+    if bird_reward:
+        query = query.where(table.bird_reward == bird_reward)
+    if bird_review is not None:
+        query = query.where(table.bird_review.is_(bird_review))
     if lead_status and hasattr(table, "lead_status"):
         query = query.where(table.lead_status == lead_status)
     if task_id or account_id:
@@ -103,6 +110,8 @@ def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard
         query = group_identical_posts(query, table, fields)
     else:
         query = query.distinct()
+    if priority_first:
+        query = query.order_by(table.bird_priority.desc())
     return query.order_by(table.id.desc()), list(query.selected_columns.keys())
 
 

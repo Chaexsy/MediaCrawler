@@ -38,6 +38,7 @@ from media_downloader import MediaDownloader, MediaType
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
 from tools import utils
+from tools.account_identity import confirm_login
 from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
@@ -100,7 +101,7 @@ class DouYinCrawler(AbstractCrawler):
                 )
                 if managed.active() and not await self.dy_client.pong(browser_context=self.browser_context):
                     raise managed.BoundaryExit('awaiting_login')
-            if await managed.login_state(True):
+            if await confirm_login("dy", self.dy_client, self.context_page):
                 return
             await managed.pending_images(self._get_media_downloader)
 

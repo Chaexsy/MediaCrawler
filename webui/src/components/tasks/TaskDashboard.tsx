@@ -19,6 +19,7 @@ import {
   Users,
   Waypoints,
 } from 'lucide-react'
+import glimmerLogo from '@/assets/glimmer.png'
 import api, {
   accountApi,
   proxyPoolApi,
@@ -27,6 +28,7 @@ import api, {
   type AccountRecord,
 } from '@/lib/api'
 import { Accounts, Pools } from './Resources'
+import { AccountSession } from './AccountSession'
 import { TaskForm, errorText, modeLabels, publishWindows } from './TaskForm'
 import { keywordExpression, type KeywordGroup } from './KeywordGroups'
 import { Modal } from './Modal'
@@ -34,7 +36,8 @@ import { DeleteTask, canDelete } from './DeleteTask'
 import { Workers } from './Workers'
 import { BrowserVerification } from './BrowserVerification'
 import { liveVerificationPhases, verificationLabels } from './verificationState'
-import { SwitchAccount } from './SwitchAccount'
+import { LoginQR } from './LoginQR'
+import { SwitchAccount, SwitchDialog } from './SwitchAccount'
 import { Diagnostics, TaskUsage } from './SourceControl'
 import './tasks.css'
 
@@ -109,49 +112,25 @@ interface Log {
   created_at: string
   message: string
 }
-function QR({ task, shard }: { task: string; shard: string }) {
-  const url = `/tasks/${task}/qrcode`
-  const result = useQuery({
-    queryKey: ['qr', task, shard],
-    queryFn: async ({ signal }) =>
-      (await api.get(url + '/status', { params: { shard_id: shard }, signal }))
-        .data,
-    refetchInterval: 2000,
-  })
-  return result.data?.ready ? (
-    <figure className="qr-code">
-      <img
-        width="180"
-        height="180"
-        src={
-          '/api' + url + '?shard_id=' + shard + '&v=' + result.data.updated_at
-        }
-        alt="平台登录二维码"
-      />
-      <figcaption>用平台 App 扫码，并在手机上确认登录。</figcaption>
-    </figure>
-  ) : (
-    <small>{result.isError ? '二维码状态读取失败，正在重试…' : '正在获取平台二维码…'}</small>
-  )
-}
 function Detail({
   id,
   accounts,
   viewResults,
-  openTask,
   onDelete,
   onEdit,
+  onSwitch,
 }: {
   id: string
   accounts: AccountRecord[]
   viewResults: (t: TaskRecord) => void
-  openTask: (id: string) => void
   onDelete: (t: TaskRecord) => void
   onEdit: (t: TaskRecord) => void
+  onSwitch: (t: TaskRecord) => void
 }) {
   const client = useQueryClient()
   const [reset, setReset] = useState(false)
   const [loginShard, setLoginShard] = useState<string | null>(null)
+  const [session, setSession] = useState<{ id: string; name: string }>()
   const [verificationShard, setVerificationShard] = useState<string | null>(null)
   const shownVerification = useRef(new Set<string>())
   const task = useQuery({
@@ -210,9 +189,10 @@ function Detail({
       task.data?.platform === 'xhs' && task.data?.purpose === 'crawl'
         ? api.post<TaskRecord>(`/tasks/${id}/shards/${shard.shard_id}/reauth`)
         : accountApi.login(shard.account_id!),
-    onSuccess: (r) => {
+    onSuccess: (r, shard) => {
       if (r.data.task_id !== id) {
-        openTask(r.data.task_id)
+        client.setQueryData(['task', r.data.task_id], r.data)
+        setSession({ id: r.data.task_id, name: accounts.find(a => a.account_id === shard.account_id)?.name || '当前账号' })
         return
       }
       client.setQueryData(['task', id], r.data)
@@ -258,6 +238,7 @@ function Detail({
     : null
   return (
     <div className="task-detail">
+      {session && <AccountSession {...session} onClose={() => setSession(undefined)} />}
       {browserShard && (
         <BrowserVerification task={t} shard={browserShard} preparing={verification.isPending}
           openingError={verification.error ? errorText(verification.error) : ''}
@@ -272,7 +253,7 @@ function Detail({
             <p>正在准备登录会话，二维码将在这里显示。</p>
           ) : authShard.reauth_requested && authShard.worker_id ? (
             <>
-              <QR task={id} shard={authShard.shard_id} />
+              <LoginQR task={id} shard={authShard.shard_id} />
               <p>在手机上确认登录后，当前任务会自动继续采集。</p>
             </>
           ) : !authShard.reauth_requested && ['running', 'completed'].includes(authShard.status) ? (
@@ -333,12 +314,12 @@ function Detail({
       {!t.risk_blocked && t.source_block && <p className="notice" role="alert">{t.source_block}</p>}
       {['xhs', 'dy', 'wb'].includes(t.platform) && <TaskUsage task={t} />}
       <div className="task-actions">
-        <SwitchAccount task={t} />
+        <SwitchAccount task={t} onOpen={onSwitch} />
         {t.purpose === 'crawl' && (
           <button
-            disabled={!canDelete(t) || change.isPending}
+            disabled={!canDelete(t) || change.isPending || (!!t.run_number && !t.account_ids.length)}
             title={
-              !canDelete(t)
+              t.run_number && !t.account_ids.length ? '请先选择账号以保留采集进度' : !canDelete(t)
                 ? '暂停或停止任务并等待分片退出后可编辑'
                 : '编辑任务配置'
             }
@@ -477,7 +458,7 @@ function Detail({
       </div>
       {sharedAccount && (
         <p className="muted shard-account">
-          全部分片共用「{sharedAccount}」，依次执行并复用登录态。
+          当前采集账号为「{sharedAccount}」。已完成分片显示实际采集账号。
         </p>
       )}
       {quotaSkipped > 0 && (
@@ -521,8 +502,8 @@ function Detail({
                 <td className="shard-count">{s.stored_comment_count.toLocaleString()}</td>
                 <td>
                   {s.account_id
-                    ? accounts.find((a) => a.account_id === s.account_id)?.name || '已分配账号'
-                    : sharedAccount ? '共用任务账号' : '使用任务账号池'}
+                    ? accounts.find((a) => a.account_id === s.account_id)?.name || '历史账号'
+                    : !t.account_ids.length ? '待选账号' : sharedAccount ? '共用任务账号' : '使用任务账号池'}
                   {s.reauth_verified_at && (
                     <small>上次扫码确认 {new Date(s.reauth_verified_at).toLocaleString('zh-CN', { hour12: false })}</small>
                   )}
@@ -532,7 +513,7 @@ function Detail({
                   ) && <button disabled={verification.isPending} onClick={() => openVerification(s.shard_id)}>打开安全验证</button>}
                   {s.status === 'awaiting_login' && !liveVerificationPhases.includes(s.verification?.phase || '') &&
                     (s.worker_id ? (
-                      <QR task={id} shard={s.shard_id} />
+                      <LoginQR task={id} shard={s.shard_id} />
                     ) : (
                       s.account_id && (
                         <button
@@ -604,11 +585,7 @@ function Detail({
     </div>
   )
 }
-export function TaskDashboard({
-  onShowDisclaimer,
-}: {
-  onShowDisclaimer: () => void
-}) {
+export function TaskDashboard() {
   const client = useQueryClient()
   const [showWorkers, setShowWorkers] = useState(false)
   const [tab, setTab] = useState(0),
@@ -621,11 +598,13 @@ export function TaskDashboard({
   const [resultTask, setResultTask] = useState<TaskRecord>(),
     [deleting, setDeleting] = useState<TaskRecord>()
   const [editing, setEditing] = useState<TaskRecord>()
+  const [switching, setSwitching] = useState<TaskRecord>()
   const tasks = useQuery({
     queryKey: ['board', offset, status, platform, keyword],
     queryFn: async () =>
       (
         await taskApi.list({
+          purpose: 'crawl',
           limit: 20,
           offset,
           status: status || undefined,
@@ -644,7 +623,7 @@ export function TaskDashboard({
           running: number
           completed: number
           attention: number
-        }>('/tasks/summary')
+        }>('/tasks/summary', { params: { purpose: 'crawl' } })
       ).data,
     refetchInterval: 5000,
   })
@@ -656,7 +635,7 @@ export function TaskDashboard({
   const accounts = useQuery({
     queryKey: ['accounts'],
     queryFn: async () => (await accountApi.list()).data,
-    refetchInterval: 8000,
+    refetchInterval: query => query.state.data?.some(a => a.cleanup_action && !a.cleanup_error) ? 1200 : 8000,
   })
   const pools = useQuery({
     queryKey: ['pools'],
@@ -685,8 +664,8 @@ export function TaskDashboard({
     setSelected('')
     setTab(1)
   }
-  const error =
-    tasks.error || accounts.error || pools.error || caps.error || overview.error
+  const error = caps.error || (tab === 2 ? accounts.error : tab === 3 ? pools.error :
+    tasks.error || accounts.error || pools.error || overview.error)
   return (
     <div className="admin-shell admin-ui">
       <aside className="admin-sidebar">
@@ -698,11 +677,9 @@ export function TaskDashboard({
             setTab(0)
           }}
         >
-          <span className="brand-mark">
-            <Waypoints size={25} />
-          </span>
+          <img className="brand-mark" src={glimmerLogo} alt="" />
           <span>
-            MediaCrawler<small>采集管理平台</small>
+            Glimmer<small>给所需之人带来希望的微光</small>
           </span>
         </a>
         <div className="nav-label">工作空间</div>
@@ -736,10 +713,6 @@ export function TaskDashboard({
               </small>
             </span>
           </div>
-          <button onClick={onShowDisclaimer}>
-            <ShieldCheck size={16} />
-            使用许可
-          </button>
         </div>
       </aside>
       <div className="admin-workspace">
@@ -815,7 +788,7 @@ export function TaskDashboard({
                     <small>
                       {
                         [
-                          '包含采集与账号验证任务',
+                          '未归档的采集任务',
                           '正在采集或等待 Worker',
                           '达到配额或完成全部目标',
                           '登录、异常暂停、失败或中断',
@@ -918,9 +891,10 @@ export function TaskDashboard({
                             {platforms.find((c) => c.platform === t.platform)
                               ?.label || t.platform}
                             <small className="cell-secondary">
-                              {t.purpose === 'crawl'
-                                ? modeLabels[t.crawler_type]
-                                : '账号验证'}
+                              {modeLabels[t.crawler_type]}
+                            </small>
+                            <small className="cell-secondary">
+                              {t.account_ids.map(id => accountList.find(a => a.account_id === id)?.name).filter(Boolean).join('、') || '待选账号'}
                             </small>
                           </td>
                           <td>
@@ -990,7 +964,7 @@ export function TaskDashboard({
                           </td>
                           <td>
                             <div className="row-actions">
-                              <SwitchAccount task={t} />
+                              <SwitchAccount task={t} onOpen={setSwitching} />
                               <button
                                 className="text-button"
                                 onClick={() => setSelected(t.task_id)}
@@ -1071,11 +1045,7 @@ export function TaskDashboard({
             </Suspense>
           )}
           {tab === 2 && (
-            <Accounts
-              accounts={accountList}
-              caps={platforms}
-              openTask={openTask}
-            />
+            <Accounts accounts={accountList} caps={platforms} />
           )}
           {tab === 3 && <Pools pools={poolList} />}
         </main>
@@ -1119,7 +1089,7 @@ export function TaskDashboard({
             id={selected}
             accounts={accountList}
             viewResults={viewResults}
-            openTask={openTask}
+            onSwitch={setSwitching}
             onEdit={(t) => {
               setSelected('')
               setEditing(t)
@@ -1130,6 +1100,17 @@ export function TaskDashboard({
             }}
           />
         </Modal>
+      )}
+      {switching && (
+        <SwitchDialog
+          task={switching}
+          onClose={() => setSwitching(undefined)}
+          openAccounts={() => {
+            setSwitching(undefined)
+            setSelected('')
+            setTab(2)
+          }}
+        />
       )}
       {deleting && (
         <DeleteTask

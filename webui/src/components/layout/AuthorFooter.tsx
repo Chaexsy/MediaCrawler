@@ -2,7 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { Sparkles, Heart } from 'lucide-react'
 
 export function AuthorFooter() {
-  const { t } = useTranslation('license')
+  const { t } = useTranslation('author')
 
   return (
     <footer className="h-24 flex-shrink-0 glass-panel border-t border-cyber-border-subtle">

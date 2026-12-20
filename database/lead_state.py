@@ -58,14 +58,16 @@ def stamp(item, raw, *, complete=True):
         item["withdrawn"] = True
 
 
-async def grant(db, task, shard):
+async def grant(db, task, shard, *, operation=None):
     from database.task_mapping import BoundaryExit
 
-    source = await db.scalar(select(m.CrawlerSource).join(
-        m.CrawlerAccount, m.CrawlerAccount.source_id == m.CrawlerSource.source_id
-    ).where(m.CrawlerAccount.account_id == shard.account_id, m.CrawlerAccount.platform == task.platform))
+    account = await db.get(m.CrawlerAccount, shard.account_id)
+    source = await db.get(m.CrawlerSource, account.source_id) if account and account.source_id else None
     now = utcnow()
-    if (source_control.source_block(source, task.platform, {task.crawler_type}, now, check_budget=False)
+    operations = {task.crawler_type}
+    if operation:
+        operations.add(operation)
+    if (source_control.account_block(account, source, task.platform, operations, now, check_budget=False)
             or task.authorization_until and task.authorization_until <= now):
         raise BoundaryExit("authorization")
     if task.risk_event_ids_json != "[]" or await db.scalar(select(m.CrawlerAccount.account_id).where(
@@ -128,7 +130,7 @@ async def observe(db, task, shard, model, identity, item, row, *, allow_insert):
     is_new = row is None
     previous = {} if is_new else {c.key: getattr(row, c.key) for c in model.__table__.columns}
     values = {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v
-              for k, v in item.items() if k in model.__table__.c and k not in PROTECTED}
+              for k, v in item.items() if k in model.__table__.c and k not in PROTECTED and not k.startswith("bird_")}
     if not is_new:
         if not item.get("_complete", True) and previous.get("content"):
             values.pop("content", None)

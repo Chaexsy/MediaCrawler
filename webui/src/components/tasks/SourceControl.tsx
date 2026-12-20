@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import api, { type AccountRecord, type TaskRecord } from '@/lib/api'
-import { Modal } from './Modal'
+import { useQuery } from '@tanstack/react-query'
+import api, { type TaskRecord } from '@/lib/api'
 import { errorText } from './TaskForm'
+import { AccountRisk } from './AccountRisk'
 
-const platforms: Record<string, string> = { xhs: '小红书', dy: '抖音', wb: '微博' }
+const platforms: Record<string, string> = { xhs: '小红书', dy: '抖音', wb: '微博', tieba: '贴吧' }
 const operations: Record<string, string> = {
   login: '登录检查', search: '搜索', detail: '详情', creator: '作者列表',
   comments: '评论', sub_comments: '回复', metadata: '地点补查', media: '媒体', schedule: '定时执行',
@@ -13,124 +13,6 @@ const labels: Record<string, string> = { ...operations, navigation: '浏览器�
 const beijing = (value: string) => new Date(value).toLocaleString('zh-CN', {
   timeZone: 'Asia/Shanghai', hour12: false,
 })
-
-interface Source {
-  source_id: string
-  subject: string
-  platform: string
-  application: string
-  purpose: string
-  evidence: string
-  retention: string
-  display_scope: string
-  operations: string[]
-  account_ids: string[]
-  expires_at: string
-  enabled: boolean
-  daily_budget: number
-  used: number
-  version: number
-  blocked_reason: string | null
-  metadata_paused: boolean
-  metadata_misses: number
-}
-
-function SourceForm({ initial, accounts, close }: {
-  initial?: Source
-  accounts: AccountRecord[]
-  close: () => void
-}) {
-  const client = useQueryClient()
-  const [platform, setPlatform] = useState(initial?.platform || 'xhs')
-  const expires = initial ? new Date(Date.parse(initial.expires_at) + 8 * 3600_000).toISOString().slice(0, 19) : ''
-  const eligible = accounts.filter(a => a.platform === platform && (!a.source_id || a.source_id === initial?.source_id))
-  const save = useMutation({
-    mutationFn: (data: FormData) => {
-      const payload = {
-        platform, subject: data.get('subject'), application: data.get('application'),
-        purpose: data.get('purpose'), evidence: data.get('evidence'), retention: data.get('retention'),
-        display_scope: data.get('display_scope'), operations: data.getAll('operation'),
-        account_ids: data.getAll('account'), enabled: data.has('enabled'),
-        daily_budget: Number(data.get('daily_budget')), version: initial?.version,
-        expires_at: new Date(`${data.get('expires_at')}+08:00`).toISOString(),
-        reset_metadata: data.has('reset_metadata'),
-      }
-      return initial ? api.put(`/sources/${initial.source_id}`, payload) : api.post('/sources', payload)
-    },
-    onSuccess: async () => {
-      await Promise.all(['sources', 'accounts', 'diagnostics', 'board', 'task'].map(key =>
-        client.invalidateQueries({ queryKey: [key] })))
-      close()
-    },
-  })
-  return <Modal title={initial ? '编辑来源授权' : '登记来源授权'} onClose={close} wide>
-    <form className="task-form" onSubmit={e => {
-      e.preventDefault()
-      save.mutate(new FormData(e.currentTarget))
-    }}>
-      <div className="task-grid">
-        <label>平台<select value={platform} disabled={!!initial} onChange={e => setPlatform(e.target.value)}>
-          {Object.entries(platforms).map(([key, name]) => <option value={key} key={key}>{name}</option>)}
-        </select></label>
-        <label>授权主体标识<input name="subject" defaultValue={initial?.subject} required maxLength={120}
-          readOnly={!!initial} placeholder="平台内唯一的主体或内部组编号" /></label>
-        <label>适用应用<input name="application" defaultValue={initial?.application} required maxLength={120} /></label>
-        <label>使用目的<input name="purpose" defaultValue={initial?.purpose} required maxLength={255} /></label>
-        <label>授权依据<input name="evidence" defaultValue={initial?.evidence} required maxLength={255} placeholder="批准文号或内部凭证编号" /></label>
-        <label>保存范围与期限<input name="retention" defaultValue={initial?.retention} required maxLength={255} /></label>
-        <label>展示范围<input name="display_scope" defaultValue={initial?.display_scope} required maxLength={255} /></label>
-        <label>到期时间（北京时间）<input type="datetime-local" name="expires_at" defaultValue={expires} step="1" required /></label>
-        <label>共享日请求上限<input type="number" name="daily_budget" min="1" max="100000000" defaultValue={initial?.daily_budget} required /></label>
-      </div>
-      <fieldset>
-        <legend>已获准的操作</legend>
-        <div className="task-checks">
-          {Object.entries(operations).filter(([key]) => platform === 'xhs' || key !== 'metadata').map(([key, name]) =>
-            <label key={key}><input type="checkbox" name="operation" value={key}
-              defaultChecked={initial?.operations.includes(key)} />{name}</label>)}
-        </div>
-        <small>采集需要登录检查权限。小红书搜索和作者任务还需详情权限。</small>
-      </fieldset>
-      <fieldset>
-        <legend>同一来源的账号</legend>
-        <div className="task-checks">
-          {eligible.map(a => <label key={a.account_id}><input type="checkbox" name="account" value={a.account_id}
-            defaultChecked={initial?.account_ids.includes(a.account_id)} />{a.name}</label>)}
-          {!eligible.length && <small>该平台暂无可绑定账号，可先保存记录，再到账号中心添加账号。</small>}
-        </div>
-        <small>同组账号依次执行，共享停采规则和每日额度。北京时间零点重置额度。</small>
-      </fieldset>
-      <div className="task-checks">
-        <label><input type="checkbox" name="enabled" defaultChecked={initial?.enabled} />已核实授权，启用此来源</label>
-        {initial?.metadata_paused && <label><input type="checkbox" name="reset_metadata" />已核对补查结果，重新启用地点补查</label>}
-      </div>
-      {save.error && <p role="alert">{errorText(save.error)}</p>}
-      <div className="task-actions"><button className="primary" disabled={save.isPending}>保存授权</button>
-        <button type="button" onClick={close}>取消</button></div>
-    </form>
-  </Modal>
-}
-
-export function Sources({ accounts }: { accounts: AccountRecord[] }) {
-  const [editing, setEditing] = useState<Source | 'new' | null>(null)
-  const sources = useQuery({ queryKey: ['sources'], queryFn: async () => (await api.get<Source[]>('/sources')).data, refetchInterval: 15000 })
-  return <section className="task-panel">
-    <div className="task-heading"><h2>来源授权与共享额度</h2>
-      <button onClick={() => setEditing('new')}>登记来源授权</button></div>
-    {sources.error && <p role="alert">{errorText(sources.error)}</p>}
-    {sources.data?.length === 0 && <p className="muted">请按平台批准范围登记授权并绑定账号，完成后可启动采集。</p>}
-    {sources.data?.map(s => <article className="resource-row" key={s.source_id}>
-      <div>
-        <strong>{platforms[s.platform]} · {s.subject}</strong>
-        <p>{s.application} · {s.purpose} · 今日请求 {s.used} / {s.daily_budget} · {s.blocked_reason || '已启用'}</p>
-        <small>{accounts.filter(a => s.account_ids.includes(a.account_id)).map(a => a.name).join('、') || '尚未绑定账号'} · 到期 {beijing(s.expires_at)}（北京时间）</small>
-        {s.metadata_paused && <p role="alert">地点补查连续 {s.metadata_misses} 次未新增地点，已暂停补查</p>}
-      </div>
-      <button onClick={() => setEditing(s)}>编辑授权</button>
-    </article>)}
-    {editing && <SourceForm initial={editing === 'new' ? undefined : editing} accounts={accounts} close={() => setEditing(null)} />}
-  </section>
-}
 
 interface Usage {
   attempts: number
@@ -146,7 +28,7 @@ interface Usage {
 interface Overview {
   day: string
   platforms: (Usage & { platform: string; risk_count: number; active_accounts: number; last_page_at: string | null })[]
-  alerts: { code: string; message: string; platform?: string; task_id?: string; until?: string; since?: string }[]
+  alerts: { code: string; message: string; platform?: string; task_id?: string; account_id?: string; deleted?: boolean; until?: string; since?: string }[]
 }
 
 export function Diagnostics({ openTask, openAccounts }: { openTask: (id: string) => void; openAccounts: () => void }) {
@@ -170,6 +52,7 @@ export function Diagnostics({ openTask, openAccounts }: { openTask: (id: string)
       <span>{a.platform && `${platforms[a.platform]} · `}{a.message}
         {a.since && ` · 自 ${beijing(a.since)}`}{a.until && ` · 等待至 ${beijing(a.until)}`}</span>
       {a.task_id ? <button onClick={() => openTask(a.task_id!)}>查看任务</button>
+        : a.deleted && a.account_id ? <AccountRisk account={{ name: '已删除账号', account_id: a.account_id, risk_reason: a.message, risk_state: a.code }} />
         : a.platform && a.code !== 'service_wait' && <button onClick={openAccounts}>查看账号</button>}
     </div>)}
   </details>
@@ -250,7 +133,7 @@ export function TaskUsage({ task }: { task: TaskRecord }) {
     {data?.started_at && <p>第 {data.run_number} 轮 · 新增 {data.new_content_count ?? '—'} 条 · 每条新增内容平均请求数 {data.requests_per_content ?? '—'}</p>}
     {data?.statistics_complete === false ? <p>第 {data.run_number} 轮未完整统计</p> : data?.items.length === 0 && <p>本轮尚无请求记录</p>}
     {data?.items.map(row => <p key={`${row.source_id}-${row.purpose}`}>
-      {labels[row.purpose] || row.purpose} · 来源 {row.source_id.slice(0, 8)} · 请求 {row.attempts} · 响应 {row.responses} · 复核 {row.reviews} · 预计可省 {row.would_skip} · 已跳过 {row.skipped}
+      {labels[row.purpose] || row.purpose} · 请求 {row.attempts} · 响应 {row.responses} · 复核 {row.reviews} · 预计可省 {row.would_skip} · 已跳过 {row.skipped}
       {row.purpose === 'metadata' && ` · 新增地点 ${row.new_place} · 仅属地 ${row.ip_only} · 无新增 ${row.no_gain}`}
     </p>)}
     {history.error && <p role="alert">{errorText(history.error)}</p>}

@@ -15,7 +15,7 @@ from api.services import task_deletion as deletion
 from config.task_filters import published_date, rejection_reason
 from database import task_mapping as ctx, task_models as m
 from database.models import XhsNote, XhsNoteComment
-from tests.test_task_queue import repo, draft
+from tests.test_task_queue import repo, draft, seed_account
 
 
 def test_cleanup_root_matches_api_file_root():
@@ -242,6 +242,7 @@ async def test_api_search_summary_delete_and_active_conflict(repo):
             await client.post(
                 "/api/tasks",
                 json={
+                    "account_ids": [await seed_account(repo)],
                     "name": "QA 搜索",
                     "platform": "xhs",
                     "targets": ["a"],

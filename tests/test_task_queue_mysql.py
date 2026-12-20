@@ -8,6 +8,7 @@ import pytest
 from api.services.task_store import TaskRepository
 from api.services.task_service import TaskService
 from api.schemas.tasks import TaskCreateRequest
+from tests.test_task_queue import seed_account
 
 pytestmark = pytest.mark.usefixtures("authorized_test_accounts")
 
@@ -89,13 +90,13 @@ async def test_mysql_next_round_and_lost_verification_lease(monkeypatch):
     from api.services.account_switch import switch_account
     from api.services.browser_verification import verification_state
     from database import task_models as m
-    from tests.test_browser_accounts import account, request
+    from tests.test_browser_accounts import account, verified_request
 
     repo, other = TaskRepository(), TaskRepository()
     monkeypatch.setattr(task_store, "_repo", repo)
     try:
         task = await TaskService(repo).create(TaskCreateRequest(
-            platform="wb", targets=["one", "two"], schedule_interval_minutes=5,
+            account_ids=[await seed_account(repo, "wb")], platform="wb", targets=["one", "two"], schedule_interval_minutes=5,
         ))
         tid = task["task_id"]
         await repo.action(tid, "start")
@@ -103,7 +104,7 @@ async def test_mysql_next_round_and_lost_verification_lease(monkeypatch):
         await repo.finish(first["lease_token"], "completed")
         paused = await repo.action(tid, "pause")
         replacement = await account(repo, "wb")
-        await switch_account(repo, tid, request(paused, replacement.account_id))
+        await switch_account(repo, tid, await verified_request(repo, paused, replacement.account_id))
         await repo.action(tid, "resume")
         second = await other.claim_shard("mysql-new")
         assert second["account_id"] == replacement.account_id
@@ -190,19 +191,18 @@ raise SystemExit(asyncio.run(main()))
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.getenv("MEDIACRAWLER_RUN_MYSQL_QA") != "1", reason="requires a disposable MySQL fixture")
 async def test_mysql_account_switch_race_and_persistent_risk():
-    from api.schemas.tasks import SwitchAccountRequest
+    from tests.test_browser_accounts import verified_request
     from api.services.account_switch import switch_account
     from api.services import account_risk
     from database import task_models as m
     first, second = TaskRepository(), TaskRepository()
     try:
-        task = await TaskService(first).create(TaskCreateRequest(platform="xhs", targets=["switch-a", "switch-b"]))
+        task = await TaskService(first).create(TaskCreateRequest(account_ids=[await seed_account(first, "xhs")], platform="xhs", targets=["switch-a", "switch-b"]))
         task = await first.action(task["task_id"], "pause")
         async with first.write() as db:
             accounts = [first.new_account("Switch QA", "xhs", "qrcode") for _ in range(2)]
             db.add_all(accounts)
-        requests = [SwitchAccountRequest(account_id=a.account_id, request_id=uuid4(),
-            expected_fingerprint=task["config_fingerprint"], expected_checkpoint_version=task["checkpoint_version"]) for a in accounts]
+        requests = [await verified_request(first, task, a.account_id) for a in accounts]
         results = await asyncio.gather(switch_account(first, task["task_id"], requests[0]),
             switch_account(second, task["task_id"], requests[1]), return_exceptions=True)
         assert sum(isinstance(r, ValueError) for r in results) == 1
@@ -226,7 +226,7 @@ async def test_mysql_account_switch_race_and_persistent_risk():
 async def test_mysql_shared_account_is_exclusive_across_tasks():
     first, second = TaskRepository(), TaskRepository()
     try:
-        a = await TaskService(first).create(TaskCreateRequest(platform="xhs", targets=["exclusive-a"]))
+        a = await TaskService(first).create(TaskCreateRequest(account_ids=[await seed_account(first, "xhs")], platform="xhs", targets=["exclusive-a"]))
         b = await TaskService(first).create(TaskCreateRequest(platform="xhs", targets=["exclusive-b"], account_ids=a["account_ids"]))
         await first.action(a["task_id"], "start")
         await first.action(b["task_id"], "start")
@@ -252,7 +252,7 @@ async def test_mysql_schedulers_queue_only_one_fresh_run():
     repo, other = TaskRepository(), TaskRepository()
     try:
         task = await TaskService(repo).create(TaskCreateRequest(
-            platform="xhs", targets=["schedule"], schedule_interval_minutes=60,
+            account_ids=[await seed_account(repo, "xhs")], platform="xhs", targets=["schedule"], schedule_interval_minutes=60,
             filters={"published_within": "7"},
         ))
         tid = task["task_id"]
@@ -419,7 +419,7 @@ asyncio.run(run())
 async def test_two_workers_share_one_account_sequentially():
     repo = TaskRepository()
     task = await TaskService(repo).create(
-        TaskCreateRequest(platform="xhs", targets=["first", "second"])
+        TaskCreateRequest(account_ids=[await seed_account(repo, "xhs")], platform="xhs", targets=["first", "second"])
     )
     await repo.action(task["task_id"], "start")
     first = await repo.claim_shard("same-account-1")
@@ -447,7 +447,7 @@ async def test_mysql_remove_quota_preserves_shards_and_admits_more(monkeypatch):
     repo = TaskRepository()
     monkeypatch.setattr(task_store, "_repo", repo)
     task = await TaskService(repo).create(
-        TaskCreateRequest(platform="xhs", targets=["first", "second"], content_limit=15)
+        TaskCreateRequest(account_ids=[await seed_account(repo, "xhs")], platform="xhs", targets=["first", "second"], content_limit=15)
     )
     tid, prefix = task["task_id"], str(uuid4())
     try:
@@ -499,7 +499,7 @@ async def test_mysql_concurrent_reauth_preserves_original_task(monkeypatch, manu
 
     repo = TaskRepository()
     monkeypatch.setattr(task_store, "_repo", repo)
-    task = await TaskService(repo).create(TaskCreateRequest(platform="xhs", targets=["reauth"]))
+    task = await TaskService(repo).create(TaskCreateRequest(account_ids=[await seed_account(repo, "xhs")], platform="xhs", targets=["reauth"]))
     tid = task["task_id"]
     try:
         await repo.action(tid, "start")

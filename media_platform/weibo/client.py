@@ -144,6 +144,9 @@ class WeiboClient(ProxyRefreshMixin):
             resp_data: Dict = await self.request(method="GET", url=f"{self._host}{uri}", headers=self.headers)
             if resp_data.get("login"):
                 ping_flag = True
+                user = resp_data.get("user") or resp_data
+                if isinstance(user, dict):
+                    self.login_nickname = user.get("screen_name")
             else:
                 utils.logger.error(f"[WeiboClient.pong] cookie may be invalid and again login...")
         except Exception as e:

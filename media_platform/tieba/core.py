@@ -38,6 +38,8 @@ from model.m_baidu_tieba import TiebaCreator, TiebaNote
 from proxy.proxy_ip_pool import IpInfoModel, ProxyIpPool, create_ip_pool
 from store import tieba as tieba_store
 from tools import utils
+from tools.account_identity import confirm_login
+from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -101,13 +103,15 @@ class TieBaCrawler(AbstractCrawler):
                     headless=config.HEADLESS,
                 )
 
-            # Inject anti-detection scripts - for Baidu's special detection
-            await self._inject_anti_detection_scripts()
+            if not managed.active():
+                await self._inject_anti_detection_scripts()
 
             self.context_page = await self.browser_context.new_page()
 
-            # First visit Baidu homepage, then click Tieba link to avoid triggering security verification
-            await self._navigate_to_tieba_via_baidu()
+            if managed.active():
+                await guarded_navigation(self.context_page, self.index_url, "tieba", wait_until="domcontentloaded")
+            else:
+                await self._navigate_to_tieba_via_baidu()
 
             # Create a client to interact with the baidutieba website.
             self.tieba_client = await self.create_tieba_client(
@@ -133,7 +137,7 @@ class TieBaCrawler(AbstractCrawler):
 
                 if managed.active() and not await self.tieba_client.pong(browser_context=self.browser_context):
                     raise managed.BoundaryExit('awaiting_login')
-            if await managed.login_state(True):
+            if await confirm_login("tieba", self.tieba_client, self.context_page):
                 return
 
             crawler_type_var.set(config.CRAWLER_TYPE)

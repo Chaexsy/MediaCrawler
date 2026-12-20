@@ -1,6 +1,27 @@
 """Native search fields accepted by each platform's content adapter."""
 
 PLATFORMS = {"xhs": "小红书", "dy": "抖音", "tieba": "贴吧", "wb": "微博"}
+ACCOUNT_OPERATIONS = {
+    "search": "搜索内容", "detail": "采集详情", "creator": "采集作者主页",
+    "comments": "采集评论", "sub_comments": "采集评论回复", "media": "采集图片及视频预览",
+    "metadata": "地点信息补查", "schedule": "定时执行任务",
+}
+
+
+def account_operations(platform):
+    return {key: label for key, label in ACCOUNT_OPERATIONS.items()
+            if (key != "metadata" or platform == "xhs") and (key != "media" or platform != "tieba")}
+
+
+def operation_dependencies(platform):
+    dependencies = {"sub_comments": ["comments"], "creator": ["detail"]}
+    if platform in ("xhs", "tieba"):
+        dependencies["search"] = ["detail"]
+    if platform == "xhs":
+        dependencies["metadata"] = ["detail"]
+    return dependencies
+
+
 FIELDS = {
     "xhs": {
         "sort": (
@@ -53,6 +74,8 @@ def capabilities():
         {
             "platform": platform,
             "label": label,
+            "account_operations": account_operations(platform),
+            "operation_dependencies": operation_dependencies(platform),
             "crawler_types": ["search", "detail", "creator"],
             "post_filters": [
                 "date_from",

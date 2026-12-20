@@ -13,10 +13,13 @@ from uuid import uuid4
 from sqlalchemy import delete, func, select, text, URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from config.capabilities import PLATFORMS
 from config.db_config import mysql_db_config, sqlite_db_config
 from database import task_models as m
+from database.account_names import account_name
 from tools.browser_environment import MANAGED_PLATFORMS, browser_ready
 from .secrets import encrypt_secret
+from .task_errors import explain_previous_search_failure, failure_context
 
 ACTIVE = ("running", "awaiting_login")
 CLAIMABLE = ("queued", "running", "awaiting_login")
@@ -170,6 +173,7 @@ async def stored_counts(db, items):
         m.CrawlerRiskEvent.event_id.in_({key for item in items for key in item.get("risk_event_ids", [])}))) }
     for item in items:
         item["risk_events"] = [risks[key] for key in item.get("risk_event_ids", []) if key in risks]
+        await explain_previous_search_failure(db, item)
     reauth_rows = await db.execute(
         select(m.CrawlerCheckpoint.shard_id, m.CrawlerCheckpoint.payload_json).where(
             m.CrawlerCheckpoint.task_id.in_(ids), m.CrawlerCheckpoint.boundary == "reauth"
@@ -219,6 +223,15 @@ async def stored_counts(db, items):
                 shard[field] for shard in item["shards"]
             )
     return items
+
+
+async def active_account_sessions(db):
+    """A queued login has no assigned shard yet. A timed-out one has no live lease."""
+    task, shard = m.CrawlerTask, m.CrawlerTaskShard
+    rows = await db.execute(select(task.task_id, task.account_ids_json).join(
+        shard, shard.task_id == task.task_id
+    ).where(task.purpose.in_(("login", "health")), (task.status == "queued") | shard.lease_token.is_not(None)))
+    return {aid: tid for tid, account_ids in rows for aid in json.loads(account_ids)}
 
 
 class TaskRepository:
@@ -299,6 +312,11 @@ class TaskRepository:
                     raise ValueError("任务配置已被修改，请重新打开编辑")
                 if previous_task.platform != platform:
                     raise ValueError("编辑任务时需沿用原平台")
+                if previous_task.run_number and not json.loads(previous_task.account_ids_json) and ids:
+                    raise ValueError("请先在任务管理中选择账号，再编辑配置，以保留原任务的采集进度")
+                if not ids:
+                    ids = json.loads(previous_task.account_ids_json)
+                    cfg["account_ids"] = ids
                 if await db.get(m.CrawlerArtifactCleanup, update_task_id):
                     raise ValueError("任务附件正在清理，请稍后编辑")
                 if (
@@ -325,36 +343,40 @@ class TaskRepository:
                 raise ValueError("已有旧版接口任务在运行")
             for aid in ids:
                 account = await db.get(m.CrawlerAccount, aid)
-                if not account or account.platform != platform:
+                if not account or account.platform != platform or account.deleted_at or account.cleanup_action:
                     raise ValueError("所选账号不存在或平台不匹配")
                 if queue and account.risk_state != "clear":
                     raise ValueError("账号存在未处理风险，请先在账号中心核对")
+            if queue and purpose in ("login", "health") and set(ids).intersection(await active_account_sessions(db)):
+                raise ValueError("账号已有登录或健康检查进行中，请查看当前验证")
             if pid := cfg.get("proxy_pool_id"):
                 pool = await db.get(m.CrawlerProxyPool, pid)
                 if not pool or not pool.enabled:
                     raise ValueError("代理池不可用")
-            if legacy and not ids and not cookie:
+            if platform in PLATFORMS and not ids and queue:
+                raise ValueError("请先在账号中心添加账号并选择采集账号")
+            if platform not in PLATFORMS and legacy and not ids and not cookie:
                 previous = await db.scalar(
                     select(m.CrawlerAccount)
                     .where(
                         m.CrawlerAccount.platform == platform,
-                        m.CrawlerAccount.name == "旧版控制台",
+                        m.CrawlerAccount.legacy_default.is_(True),
+                        m.CrawlerAccount.deleted_at.is_(None),
+                        m.CrawlerAccount.cleanup_action.is_(None),
+                        m.CrawlerAccount.login_required.is_(False),
                         m.CrawlerAccount.login_type == cfg["login_type"],
                     )
                     .limit(1)
                 )
                 if previous:
                     if queue and previous.risk_state != "clear":
-                        raise ValueError("旧版控制台账号存在未处理风险，请先在账号中心核对")
+                        raise ValueError("默认账号存在未处理风险，请先在账号中心核对")
                     ids = [previous.account_id]
-            if not ids:
-                # Independent default profiles also let two tasks on the same platform run concurrently.
-                account = self.new_account(
-                    "旧版控制台" if legacy else cfg["name"][:215] + " · 登录账号",
-                    platform,
-                    cfg["login_type"],
-                    cookie,
-                )
+            if platform not in PLATFORMS and not ids:
+                # Preserve the CLI-only legacy platforms outside the workbench.
+                name = await self.account_alias(db, platform)
+                account = self.new_account(name, platform, cfg["login_type"], cookie)
+                account.legacy_default = legacy and not cookie
                 db.add(account)
                 ids = [account.account_id]
             start_page = cfg["start_page"]
@@ -453,36 +475,41 @@ class TaskRepository:
                 task = m.CrawlerTask(
                     task_id=uid(), purpose=purpose, legacy=legacy, **configuration
                 )
-            db.add(task)
-            await db.flush()
-            if queue:
-                from .source_control import task_block
-                if reason := await task_block(db, task):
-                    raise ValueError(reason)
-            shards = [
-                m.CrawlerTaskShard(
-                    shard_id=uid(),
-                    task_id=task.task_id,
-                    target=t,
-                    target_index=i,
-                    status=task.status,
-                    current_page=start_page,
-                )
-                for i, t in enumerate(queries)
-            ]
-            select_rotation(task, shards)
-            db.add_all(shards)
-            report(
-                db,
-                task,
-                (
-                    "配置已更新，保留已采集数据，从起始页重新执行"
-                    if previous_task
-                    else "任务已入队" if queue else "草稿已保存"
-                ),
+            return await self.save_task(db, task, queries, updated=bool(previous_task))
+
+    async def save_task(self, db, task, queries, *, updated=False):
+        """Persist the task and its initial shards under the caller's queue lock."""
+        db.add(task)
+        await db.flush()
+        queued = task.status == "queued"
+        if queued:
+            from .source_control import task_block
+            if reason := await task_block(db, task):
+                raise ValueError(reason)
+        shards = [
+            m.CrawlerTaskShard(
+                shard_id=uid(),
+                task_id=task.task_id,
+                target=t,
+                target_index=i,
+                status=task.status,
+                current_page=task.current_page,
             )
-            await db.flush()
-            return (await stored_counts(db, [task_view(task, shards)]))[0]
+            for i, t in enumerate(queries)
+        ]
+        select_rotation(task, shards)
+        db.add_all(shards)
+        report(
+            db,
+            task,
+            (
+                "配置已更新，保留已采集数据，从起始页重新执行"
+                if updated
+                else "任务已入队" if queued else "草稿已保存"
+            ),
+        )
+        await db.flush()
+        return (await stored_counts(db, [task_view(task, shards)]))[0]
 
     async def update_content_limit(self, db, task, configuration):
         """Keep result attribution and make quota-truncated tasks manually resumable."""
@@ -527,6 +554,14 @@ class TaskRepository:
         return (await stored_counts(db, [task_view(task, shards)]))[0]
 
     @staticmethod
+    async def account_alias(db, platform, requested=None, *, exclude_id=None):
+        # Call under write() so concurrent creates and renames see the last committed alias.
+        query = select(m.CrawlerAccount.name).where(m.CrawlerAccount.platform == platform)
+        if exclude_id is not None:
+            query = query.where(m.CrawlerAccount.account_id != exclude_id)
+        return account_name(platform, await db.scalars(query), requested)
+
+    @staticmethod
     def new_account(name, platform, login_type, cookie=None):
         aid = uid()
         root = Path(
@@ -550,7 +585,7 @@ class TaskRepository:
             )
         ).all()
 
-    async def list_tasks(self, *, status=None, platform=None, keyword=None, limit=50, offset=0):
+    async def list_tasks(self, *, status=None, platform=None, keyword=None, purpose=None, limit=50, offset=0):
         await self.ensure_schema()
         query = select(m.CrawlerTask)
         if status:
@@ -559,6 +594,8 @@ class TaskRepository:
             query = query.where(m.CrawlerTask.status != "archived")
         if platform:
             query = query.where(m.CrawlerTask.platform == platform)
+        if purpose:
+            query = query.where(m.CrawlerTask.purpose == purpose)
         if keyword:
             query = query.where(m.CrawlerTask.name.contains(keyword, autoescape=True))
         async with self.sessions() as db:
@@ -897,7 +934,7 @@ class TaskRepository:
         select_rotation(task, shards)
 
     async def claim_shard(self, worker_id):
-        from .source_control import members, pause_task, task_block, used_today
+        from .source_control import exhausted, members, pause_task, task_block
         async with self.write() as db:
             worker = await db.get(m.RuntimeHeartbeat, worker_id)
             if worker and (worker.role != "worker" or not worker.accepting_tasks):
@@ -958,13 +995,13 @@ class TaskRepository:
                                                   if s.target in active_pair and s.status not in ("completed", "skipped")}
                 if priority[task.task_id] and shard.target not in priority[task.task_id]:
                     continue
+                if task.task_id not in checked_sources:
+                    checked_sources.add(task.task_id)
+                    # A sibling can still be committing the last admitted response.
+                    if reason := await task_block(db, task, check_budget=task.task_id not in running_tasks):
+                        await pause_task(self, db, task, reason)
+                        continue
                 if task.platform in MANAGED_PLATFORMS:
-                    if task.task_id not in checked_sources:
-                        checked_sources.add(task.task_id)
-                        # A sibling can still be committing the last admitted response.
-                        if reason := await task_block(db, task, check_budget=task.task_id not in running_tasks):
-                            await pause_task(self, db, task, reason)
-                            continue
                     if task.task_id in running_tasks and task.request_budget is not None and task.requests_used >= task.request_budget:
                         continue
                     if not ready:
@@ -1020,11 +1057,11 @@ class TaskRepository:
                     if aid not in ids or aid in busy:
                         continue
                     acc = await db.get(m.CrawlerAccount, aid)
-                    if not acc or acc.platform != task.platform or acc.risk_state != "clear":
+                    if not acc or acc.platform != task.platform or acc.risk_state != "clear" or acc.deleted_at or acc.cleanup_action:
                         continue
                     if task.task_id in running_tasks and acc.source_id:
                         source = await db.get(m.CrawlerSource, acc.source_id)
-                        if used_today(source, utcnow()) >= source.daily_budget:
+                        if exhausted(source, utcnow()) or exhausted(acc, utcnow()):
                             busy.add(aid)
                             continue
                     if acc.cooldown_until and acc.cooldown_until > utcnow():
@@ -1147,7 +1184,7 @@ class TaskRepository:
             if task.status in ("completed", "stopped", "failed"):
                 await finish_round(db, task)
 
-    async def finish(self, token, outcome, message=None, *, error_code=None):
+    async def finish(self, token, outcome, message=None, *, error_code=None, operation=None):
         async with self.write() as db:
             shard = await db.scalar(
                 select(m.CrawlerTaskShard).where(m.CrawlerTaskShard.lease_token == token)
@@ -1157,10 +1194,10 @@ class TaskRepository:
             task = await db.get(m.CrawlerTask, shard.task_id)
             if error_code and not task.control_requested and not json.loads(task.risk_event_ids_json):
                 task.error_code = error_code
-            await self.release(db, task, shard, outcome, message)
+            await self.release(db, task, shard, outcome, message, operation=operation)
             await self.aggregate(db, task)
 
-    async def release(self, db, task, shard, outcome, message):
+    async def release(self, db, task, shard, outcome, message, *, operation=None):
         acc = await db.get(m.CrawlerAccount, shard.account_id)
         lease = (
             await db.get(m.CrawlerProxyLease, shard.proxy_lease_id)
@@ -1176,6 +1213,7 @@ class TaskRepository:
                     db, await db.get(m.CrawlerProxyEndpoint, lease.endpoint_id), False, None
                 )
         original_outcome = outcome
+        independent = not task.control_requested and not json.loads(task.risk_event_ids_json)
         marker = await db.scalar(select(m.CrawlerCheckpoint).where(
             m.CrawlerCheckpoint.shard_id == shard.shard_id,
             m.CrawlerCheckpoint.boundary == "verification",
@@ -1242,7 +1280,12 @@ class TaskRepository:
             }[outcome]
         if original_outcome == "awaiting_login" and acc and message:
             acc.login_status, acc.needs_attention, acc.last_error = "expired", True, message
+            if acc.login_required and not acc.last_login_at:
+                acc.login_status = "unknown"
             acc.failure_count += 1
+        elif task.purpose == "login" and acc and acc.login_status == "awaiting_login":
+            # A cancelled or interrupted login has no live QR code after the lease is released.
+            acc.login_status = "unknown"
         if outcome in ("paused", "stopped", "failed", "interrupted", "completed", "awaiting_login"):
             if outcome == "completed" and verification.get("phase") == "queued":
                 ended = "分片已完成，无需打开验证窗口"
@@ -1254,6 +1297,19 @@ class TaskRepository:
                 verification.update(phase="closed", requested=False, message=message or ended)
                 marker.payload_json = json.dumps(verification, ensure_ascii=False)
                 message = message or ended
+        if independent and task.purpose == "crawl" and outcome in ("failed", "awaiting_login", "interrupted", "paused"):
+            from .task_notice import enqueue
+
+            code = task.error_code or ("login_expired" if outcome == "awaiting_login" else "worker")
+            if code == "business_response" and not operation:
+                operation = task.crawler_type
+            if outcome == "interrupted" and not message:
+                message = "采集进程中断，已保留最后成功断点"
+            if (outcome != "paused" or task.error_code) and not (
+                    outcome == "awaiting_login" and shard.status == "awaiting_login" and shard.last_error):
+                enqueue(db, task, shard, code, operation=operation, detail=message)
+            if message and code != "verification":
+                message = failure_context(task, shard, message, operation)
         if message:
             task.last_error = shard.last_error = message
         if outcome in ("failed", "awaiting_login") and message:
@@ -1406,12 +1462,17 @@ class TaskRepository:
                     return "lost"
                 task = await db.get(m.CrawlerTask, shard.task_id)
                 task.heartbeat_at = shard.heartbeat_at = utcnow()
-                if not task.control_requested and task.platform in MANAGED_PLATFORMS:
+                if not task.control_requested and task.platform in PLATFORMS:
                     from .source_control import task_block
                     if reason := running_block(task, shard) or await task_block(
                             db, task, account_ids=[shard.account_id], check_budget=False, check_risk=False):
                         task.last_error = reason
                         task.error_code = "progress_timeout" if "进展" in reason else "authorization"
+                        if task.error_code == "progress_timeout":
+                            from .task_notice import enqueue
+
+                            task.last_error = shard.last_error = failure_context(task, shard, reason)
+                            enqueue(db, task, shard, task.error_code)
                         task.control_requested, task.next_run_at = "pause", None
                         report(db, task, task.last_error, "request_block", "warning", shard.shard_id)
                         await self.aggregate(db, task)

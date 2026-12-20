@@ -28,6 +28,17 @@ interface ResultsPage {
 }
 const fieldLabels: Record<string, string> = {
   id: '记录编号',
+  bird_category: '事件分类',
+  bird_reward: '寻鸟酬谢',
+  bird_ai_status: '模型校阅状态',
+  bird_species: '提及鸟种',
+  bird_priority: '线索优先级',
+  bird_tags: '事件标签',
+  bird_method: '分类方式',
+  bird_details: '事件特征与依据',
+  bird_review: '分类待复核',
+  bird_updated_at: '分类更新时间',
+  bird_revision: '治理版本',
   identical_count: '相同文案原帖数（含本帖）',
   title: '标题',
   desc: '正文',
@@ -85,6 +96,50 @@ const regionSources: Record<string, string> = {
 }
 const leadStates: Record<string, string> = {
   pending: '待核实', review: '疑似已认领', verified: '已核实有效', resolved: '已解决', dismissed: '已排除', withdrawn: '已撤回',
+}
+const categories = ['丢失寻鸟', '捡拾收留', '现场目击', '一般求助', '普通送养', '其他无关', '无法判断']
+
+function CategoryReview({ platform, kind, row, update }: {
+  platform: string
+  kind: string
+  row: Record<string, unknown>
+  update: (row: Record<string, unknown>) => void
+}) {
+  const query = useQueryClient()
+  const [category, setCategory] = useState(String(row.bird_category || ''))
+  const [reward, setReward] = useState(String(row.bird_reward || ''))
+  const [reason, setReason] = useState('')
+  const review = useMutation({
+    mutationFn: async () => (await api.post(`/data/records/${platform}/${kind}/${row.id}/category`, {
+      category, reward: category === '丢失寻鸟' && reward ? reward : null,
+      reason: reason.trim(), updated_at: row.bird_updated_at, source_ts: row.last_modify_ts,
+    })).data,
+    onSuccess: values => {
+      update({ ...row, ...values })
+      setReason('')
+      query.invalidateQueries({ queryKey: ['records'] })
+      query.invalidateQueries({ queryKey: ['record-regions'] })
+    },
+  })
+  return <section className="config-summary lead-review">
+    <strong>事件分类 · {String(row.bird_category || '待治理')}{!!row.bird_review && ' · 待复核'}</strong>
+    <small>{[row.bird_reward, row.bird_species, row.bird_tags, row.bird_method].filter(Boolean).join(' · ')}</small>
+    {!!row.bird_details && <p>{displayValue('bird_details', row.bird_details)}</p>}
+    <div className="task-actions">
+      <select aria-label="复核事件分类" value={category} onChange={e => setCategory(e.target.value)}>
+        <option value="">选择分类</option>
+        {categories.map(name => <option key={name}>{name}</option>)}
+      </select>
+      {category === '丢失寻鸟' && <select aria-label="复核寻鸟酬谢" value={reward} onChange={e => setReward(e.target.value)}>
+        <option value="">自动判断酬谢</option>
+        <option>有偿</option><option>无偿</option><option>未说明</option>
+      </select>}
+      <input aria-label="分类依据" value={reason} maxLength={300} placeholder="填写分类依据" onChange={e => setReason(e.target.value)} />
+      <button className="primary" disabled={!category || !reason.trim() || review.isPending} onClick={() => review.mutate()}>确认分类</button>
+    </div>
+    {review.error && <p role="alert">{errorText(review.error)}</p>}
+    {review.isSuccess && !reason && <small role="status">分类已保存</small>}
+  </section>
 }
 
 interface Revision {
@@ -149,6 +204,11 @@ function displayValue(key: string, value: unknown) {
   if (key === 'withdrawn') return value ? '是' : '否'
   if (['province', 'city', 'region_source'].includes(key) && !value) return '未识别'
   if (value === null || value === undefined || value === '') return '—'
+  if (key === 'bird_review') return value ? '是' : '否'
+  if (key === 'bird_details') {
+    const details = JSON.parse(String(value)) as Record<string, string | string[]>
+    return Object.entries(details).map(([label, item]) => `${label} · ${Array.isArray(item) ? item.join('、') : item}`).join('　')
+  }
   if (key === 'image_object_keys' && Array.isArray(value)) return value.join('、') || '—'
   if (key === 'video_preview_source') return value === 'first_frame' ? '平台首帧' : '静态封面'
   if (key === 'media_status') {
@@ -163,6 +223,7 @@ function displayValue(key: string, value: unknown) {
       'add_ts',
       'last_modify_ts',
       'media_updated_at',
+      'bird_updated_at',
       'last_update_time',
     ].includes(key) &&
     Number(value)
@@ -192,6 +253,10 @@ export function Results({
   const [province, setProvince] = useState('')
   const [city, setCity] = useState('')
   const [leadStatus, setLeadStatus] = useState('')
+  const [category, setCategory] = useState('')
+  const [reward, setReward] = useState('')
+  const [reviewOnly, setReviewOnly] = useState(false)
+  const [priorityFirst, setPriorityFirst] = useState(false)
   const [deduplicate, setDeduplicate] = useState(true)
   const hasLeads = kind === 'content' && ['xhs', 'dy', 'wb'].includes(platform)
   const canDeduplicate = hasLeads || (kind === 'content' && platform === 'tieba')
@@ -236,6 +301,10 @@ export function Results({
     refetchInterval: 5000,
   })
   const params = new URLSearchParams({ kind, platform })
+  if (category) params.set('bird_category', category)
+  if (category === '丢失寻鸟' && reward) params.set('bird_reward', reward)
+  if (reviewOnly) params.set('bird_review', 'true')
+  if (priorityFirst) params.set('priority_first', 'true')
   if (hasLeads && leadStatus) params.set('lead_status', leadStatus)
   if (keyword) params.set('keyword', keyword)
   if (account) params.set('account_id', account)
@@ -377,6 +446,29 @@ export function Results({
             placeholder="来源关键词、标题或正文"
           />
         </label>
+        <label>事件分类
+          <select value={category} onChange={event => {
+            setCategory(event.target.value)
+            setReward('')
+            setProvince('')
+            setCity('')
+            setOffset(0)
+          }}>
+            <option value="">全部分类</option>
+            {categories.map(name => <option key={name}>{name}</option>)}
+          </select>
+        </label>
+        {category === '丢失寻鸟' && <label>寻鸟酬谢
+          <select value={reward} onChange={event => {
+            setReward(event.target.value)
+            setProvince('')
+            setCity('')
+            setOffset(0)
+          }}>
+            <option value="">全部酬谢情况</option>
+            <option>有偿</option><option>无偿</option><option>未说明</option>
+          </select>
+        </label>}
         {hasLeads && <label>线索状态
           <select value={leadStatus} onChange={event => { setLeadStatus(event.target.value); setOffset(0) }}>
             <option value="">全部状态</option>
@@ -430,6 +522,18 @@ export function Results({
             </button>
           ))}
         </div>
+        <label className="task-checks">
+          <input type="checkbox" checked={reviewOnly} onChange={event => {
+            setReviewOnly(event.target.checked)
+            setOffset(0)
+          }} />分类待复核
+        </label>
+        <label className="task-checks">
+          <input type="checkbox" checked={priorityFirst} onChange={event => {
+            setPriorityFirst(event.target.checked)
+            setOffset(0)
+          }} />高价值线索优先
+        </label>
         {canDeduplicate && (
           <label className="task-checks" title="标题和正文完全相同的原帖仅显示一条，导出与列表一致。取消勾选可查看所有原帖。">
             <input type="checkbox" checked={deduplicate} onChange={event => {
@@ -503,6 +607,7 @@ export function Results({
                 />
               </th>
               <th>{kind === 'comments' ? '评论内容' : '内容标题 / 摘要'}</th>
+              <th>事件分类</th>
               <th>{kind === 'comments' ? '评论者' : '作者'}</th>
               <th>省份</th>
               <th>城市</th>
@@ -549,6 +654,11 @@ export function Results({
                       {hasLeads && ` · ${displayValue('lead_status', row.lead_status)}`}
                       {Number(row.identical_count) > 1 && ` · 同文 ${row.identical_count} 条`}
                     </small>
+                  </td>
+                  <td>
+                    <strong>{[row.bird_category || '待治理', row.bird_reward].filter(Boolean).join(' · ')}</strong>
+                    {!!row.bird_review && <small className="cell-secondary">分类待复核</small>}
+                    <small className="cell-secondary">{[row.bird_species, row.bird_tags].filter(Boolean).join(' · ')}</small>
                   </td>
                   <td>{String(row.nickname || row.user_nickname || '—')}</td>
                   <td>
@@ -634,6 +744,7 @@ export function Results({
       {rawOpen && <RawResponses platform={platform} task={task} onClose={() => setRawOpen(false)} />}
       {preview && (
         <Modal title="数据详情" wide onClose={() => setPreview(undefined)}>
+          <CategoryReview platform={platform} kind={kind} row={preview} update={setPreview} />
           {hasLeads && <LeadReview platform={platform} row={preview} update={setPreview} />}
           <div className="record-region" aria-label="地区标记">
             <div><small>省份</small><strong>{displayValue('province', preview.province)}</strong></div>
@@ -651,7 +762,7 @@ export function Results({
           <dl className="record-fields">
             {Object.entries(preview)
               .filter(
-                ([k]) => !['xsec_token', 'image_list', 'pictures'].includes(k),
+                ([k]) => !['xsec_token', 'image_list', 'pictures', 'bird_details', 'bird_category', 'bird_species', 'bird_tags', 'bird_method', 'bird_review'].includes(k),
               )
               .map(([k, v]) => (
                 <div key={k}>

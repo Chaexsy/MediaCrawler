@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
 import api, {
+  accountLabel,
   taskApi,
   type Capability,
   type AccountRecord,
@@ -56,6 +57,9 @@ export function TaskForm({
     queryFn: async () => (await api.get('/config/task-options')).data,
   })
   const [platform, setPlatform] = useState(initial?.platform || 'xhs')
+  const [selected, setSelected] = useState(initial?.account_ids ?? [])
+  const available = accounts.filter(a => a.platform === platform && !a.cleanup_action)
+  const hasAccount = selected.length > 0 && selected.every(id => available.some(a => a.account_id === id))
   const managed = ['xhs', 'dy', 'wb'].includes(platform)
   const authorization = initial?.authorization_until
     ? new Date(Date.parse(initial.authorization_until) + 8 * 3600_000).toISOString().slice(0, 19)
@@ -110,6 +114,7 @@ export function TaskForm({
       className="task-form create-form"
       onSubmit={(e) => {
         e.preventDefault()
+        if (!hasAccount) return
         const data = new FormData(e.currentTarget)
         const str = (k: string) => String(data.get(k) ?? '')
         const targets =
@@ -131,14 +136,13 @@ export function TaskForm({
           operator === (initial.filters.keyword_operator || 'any') &&
           JSON.stringify(groups) === JSON.stringify(initialKeywordGroups(initial)) &&
           fields.every((field) => str(field.key) === String(initial.filters[field.key] ?? field.values[0]?.value ?? ''))
-        const selected = data.getAll('account').map(String)
         const keepAccountOrder = initial && initial.account_ids.length === selected.length &&
           initial.account_ids.every((id) => selected.includes(id))
         save.mutate({
           name: str('name').trim(),
           platform,
           crawler_type: mode,
-          login_type: initial?.login_type || 'qrcode',
+          login_type: keepAccountOrder ? initial.login_type : available.find(a => a.account_id === selected[0])?.login_type || 'qrcode',
           targets,
           account_ids: keepAccountOrder ? initial.account_ids : selected,
           proxy_pool_id: str('proxy') || null,
@@ -216,7 +220,10 @@ export function TaskForm({
             aria-label="平台"
             value={platform}
             disabled={!!initial}
-            onChange={(e) => setPlatform(e.target.value)}
+            onChange={(e) => {
+              setPlatform(e.target.value)
+              setSelected([])
+            }}
           >
             {caps.map((c) => (
               <option key={c.platform} value={c.platform}>
@@ -332,21 +339,19 @@ export function TaskForm({
       <fieldset>
         <legend>采集账号</legend>
         <div className="task-checks" key={platform}>
-          {accounts
-            .filter((a) => a.platform === platform)
-            .map((a) => (
+          {available.map((a) => (
               <label key={a.account_id}>
                 <input
                   type="checkbox"
                   name="account"
                   value={a.account_id}
-                  defaultChecked={initial?.account_ids.includes(a.account_id)}
+                  checked={selected.includes(a.account_id)}
+                  onChange={e => setSelected(e.target.checked ? [...selected, a.account_id] : selected.filter(id => id !== a.account_id))}
                 />
-                {a.name}{managed && !a.source_id && '（待绑定授权）'}
+                {accountLabel(a)}
               </label>
             ))}
-          <small>未选择时，为此任务创建独立扫码账号。</small>
-          <small>{managed ? '开始前需在账号中心绑定来源授权，同一来源的账号共享每日额度。' : '一个账号可供全部关键词分片依次使用。'}</small>
+          {!hasAccount && <small>{available.length ? '请选择采集账号。' : '该平台暂无账号，请先在账号中心添加。'}</small>}
         </div>
       </fieldset>
       <div className="task-grid">
@@ -456,14 +461,14 @@ export function TaskForm({
             {platform === 'xhs' ? '详情去重与地点补查' : '跨任务详情复用'}
             <select name="savings_mode" defaultValue={initial?.storage.savings_mode || 'observe'}>
               <option value="observe">先观察 · 记录预计可省请求</option>
-              <option value="apply">实际节省 · 复用同授权来源的有效详情</option>
+              <option value="apply">实际节省 · 复用相同权限范围内的有效详情</option>
             </select>
-            <small>跨任务复用期为 6 小时。{platform === 'xhs' && '地点补查需单独授权。'}</small>
+            <small>跨任务复用期为 6 小时。{platform === 'xhs' && '可在账号设置中开启地点补查。'}</small>
           </label>}
           {mode !== 'detail' && <label>
             每轮状态刷新请求上限
             <input type="number" name="refresh_budget" min="0" max="100" required defaultValue={initial?.storage.refresh_budget ?? 0} />
-            <small>0 关闭。刷新超过 6 小时的未结线索，计入任务及来源额度。{platform === 'xhs' && '仅检查本页再次命中的笔记。'}</small>
+            <small>0 关闭。刷新超过 6 小时的未结线索，计入任务及账号额度。{platform === 'xhs' && '仅检查本页再次命中的笔记。'}</small>
           </label>}
           <label>
             每轮业务请求上限
@@ -474,7 +479,7 @@ export function TaskForm({
           <label>
             任务截止时间（北京时间）
             <input type="datetime-local" name="authorization_until" step="1" defaultValue={authorization} />
-            <small>与来源授权取较早期限，到期自动暂停。</small>
+            <small>与账号有效期取较早期限，到期自动暂停。</small>
           </label>
         </>}
       </div>
@@ -527,7 +532,7 @@ export function TaskForm({
         </p>
       )}
       <div className="form-footer">
-        <button className="primary" disabled={save.isPending || !options.data}>
+        <button className="primary" disabled={save.isPending || !options.data || !hasAccount}>
           {save.isPending ? '正在保存…' : initial ? '保存修改' : '保存草稿'}
         </button>
         <button type="button" onClick={onClose}>

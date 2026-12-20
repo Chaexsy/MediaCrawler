@@ -40,7 +40,8 @@ async def test_comments_walk_pages_until_total_reply_page():
         total_replay_page=2,
     )
 
-    async def fake_get_page_data(note_id, page=1):
+    async def fake_get_page_data(note_id, page=1, *, operation):
+        assert operation == "comments"
         pages.append(page)
         return {"forum": {"id": 1, "name": "加工中心"}, "post_list": []}
 

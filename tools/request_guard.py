@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 import config
 from database import task_mapping as ctx, task_models as m, raw_archive, lead_state
 from api.services.task_store import get_task_repository, report, utcnow
+from api.services.task_errors import current_operation
 from api.services import account_risk, source_control
 from tools.platform_errors import AuthenticationError, PlatformAccessError, VerificationRequiredError, RateLimitError
 
@@ -147,9 +148,17 @@ class RequestGuard:
         operation = "login" if purpose in ("navigation", "verification") else purpose
         if operation == "business":
             operation = task.crawler_type
-        if source_control.source_block(source, task.platform, {operation}, now, check_budget=False):
+        if source_control.account_block(account, source, task.platform, {operation}, now,
+                                        purpose=task.purpose, check_budget=False):
             raise ctx.BoundaryExit("authorization")
-        if source_control.used_today(source, now) >= source.daily_budget:
+        if source_control.exhausted(account, now):
+            raise ctx.BoundaryExit("account_budget")
+        if task.platform == "tieba" and source is None and account.operations_json is None:
+            # Historical Tieba jobs predate the account usage ledger.
+            return account, None, now, event
+        if not source:
+            raise ctx.BoundaryExit("authorization")
+        if source_control.exhausted(source, now):
             raise ctx.BoundaryExit("source_budget")
         if purpose == "metadata" and source.metadata_misses >= source_control.METADATA_MISS_LIMIT:
             raise ctx.BoundaryExit("authorization")
@@ -161,6 +170,7 @@ class RequestGuard:
         return account, source, now, event
 
     async def before_request(self, platform=None, purpose="business"):
+        current_operation.set(purpose)
         interval = max(5.0, float(config.CRAWLER_MAX_SLEEP_SEC))
         if not ctx.active() and self.last_started is not None:
             await interruptible_wait(interval - (time.monotonic() - self.last_started))
@@ -168,6 +178,8 @@ class RequestGuard:
         while ctx.active():
             async with ctx.ownership() as (db, task, shard):
                 account, source, now, event = await self._admit(db, task, shard, platform, purpose)
+                if source is None:
+                    return
                 interval = max(interval, json.loads(task.storage_json).get("request_interval", 5))
                 if account.slow_until and account.slow_until > utcnow():
                     interval = max(interval, 10.0)
@@ -183,8 +195,9 @@ class RequestGuard:
                         category = "refresh"
                     account.last_request_at = source.last_request_at = request_timestamp()
                     task.requests_used += 1
-                    source.used = source_control.used_today(source, now) + 1
-                    source.budget_day = source_control.billing_day(now)
+                    for policy in (account, source):
+                        policy.used = source_control.used_today(policy, now) + 1
+                        policy.budget_day = source_control.billing_day(now)
                     self.grant = (shard.lease_token, source.source_id, source.version)
                     self.usage = source_control.usage_key(task, shard, source, category, now)
                     review = purpose != "verification" and bool(manual_confirmation.get() or event)

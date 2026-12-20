@@ -297,6 +297,22 @@ class CrawlerAccount(Base):
     source_id = Column(String(36), nullable=True, index=True)
     last_business_at = Column(DateTime, nullable=True)
     name = Column(String(255), nullable=False)
+    legacy_default = Column(Boolean, nullable=False, default=False, server_default="0")
+    nickname = Column(String(255))
+    remark = Column(String(120))
+    operations_json = Column(Text)
+    daily_budget = Column(Integer)
+    expires_at = Column(DateTime)
+    budget_day = Column(String(10))
+    used = Column(Integer, nullable=False, default=0, server_default="0")
+    last_login_at = Column(DateTime)
+    login_required = Column(Boolean, nullable=False, default=False, server_default="0")
+    deleted_at = Column(DateTime)
+    cleanup_action = Column(String(12))
+    cleanup_id = Column(String(36))
+    cleanup_until = Column(DateTime)
+    cleanup_error = Column(String(255))
+    cleanup_qr_json = Column(Text)
     platform = Column(String(32), nullable=False, index=True)
     login_type = Column(String(32), nullable=False, default="qrcode")
     login_status = Column(String(32), nullable=False, default="unknown", index=True)
@@ -324,9 +340,10 @@ class CrawlerAccount(Base):
 
 
 class CrawlerSource(Base):
-    """One operator-confirmed permission and accounting boundary per platform subject."""
+    """Accounting scope for an individual account or an explicit shared policy."""
     __tablename__ = "crawler_sources"
     source_id = Column(String(36), primary_key=True)
+    is_personal = Column(Boolean, nullable=False, default=False, server_default="0")
     platform = Column(String(32), nullable=False)
     subject = Column(String(120), nullable=False)
     application = Column(String(120), nullable=False)
@@ -335,9 +352,9 @@ class CrawlerSource(Base):
     retention = Column(String(255), nullable=False)
     display_scope = Column(String(255), nullable=False)
     operations_json = Column(Text, nullable=False)
-    expires_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime)
     enabled = Column(Boolean, nullable=False, default=False)
-    daily_budget = Column(Integer, nullable=False)
+    daily_budget = Column(Integer)
     budget_day = Column(String(10))
     used = Column(Integer, nullable=False, default=0)
     last_request_at = Column(DateTime)

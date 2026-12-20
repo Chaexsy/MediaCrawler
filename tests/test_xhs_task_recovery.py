@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -113,6 +113,44 @@ async def test_reauth_failure_can_retry_and_pause_is_respected(repo, monkeypatch
         await ctx.login_state(True)
     await repo.finish(third["lease_token"], "interrupted")
     assert (await repo.get_task(tid))["status"] == "paused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing,force_qr", [(True, False), (False, False), (True, True)])
+async def test_switch_login_checks_or_prompts_without_collecting(repo, monkeypatch, browser_session, existing, force_qr):
+    from api.services import task_child
+    from api.services.account_switch import start_switch_login, switch_account
+    from main import CrawlerFactory
+    from media_platform.xhs import login
+    from tests.test_browser_accounts import account, request
+
+    task = await draft(repo)
+    tid = task["task_id"]
+    await repo.action(tid, "pause")
+    paused = await repo.get_task(tid)
+    new = await account(repo)
+    req = request(paused, new.account_id, force_qr=force_qr)
+    await start_switch_login(repo, tid, req)
+    claim = await repo.claim_shard("login-worker")
+    monkeypatch.setenv("MEDIACRAWLER_LEASE", claim["lease_token"])
+    crawler, browser, _ = browser_session
+    browser.clear_cookies = AsyncMock()
+    browser.close = AsyncMock()
+    monkeypatch.setitem(CrawlerFactory.CRAWLERS, "xhs", lambda: crawler)
+
+    async def query_self(client):
+        authenticated = existing or login.utils.show_qrcode.called
+        return {"success": authenticated, "data": {"result": {"success": authenticated}}}
+
+    monkeypatch.setattr(XiaoHongShuClient, "query_self", query_self)
+    with patch.dict(vars(config)), patch("logging.disable"):
+        await task_child.main()
+    assert browser.clear_cookies.await_count == int(force_qr)
+    assert login.utils.show_qrcode.call_count == int(force_qr or not existing)
+    crawler.search.assert_not_awaited()
+    await repo.finish(claim["lease_token"], "completed")
+    assert await repo.get_task(tid) == paused
+    assert (await switch_account(repo, tid, req))["status"] == "paused"
 
 
 @pytest.mark.asyncio

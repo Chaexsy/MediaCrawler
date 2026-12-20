@@ -67,7 +67,7 @@ class VerificationLink(BaseModel):
             raise ValueError("验证链接已失效，请查看最新的任务状态") from None
 
 
-async def send_dingtalk(webhook: str, secret: str, text: str):
+async def send_dingtalk(webhook: str, secret: str, text: str, *, title: str = "采集任务需要人工验证"):
     url = urlsplit(webhook)
     tokens = parse_qs(url.query).get("access_token", [])
     if (url.scheme != "https" or url.netloc != "oapi.dingtalk.com" or url.path != "/robot/send"
@@ -76,7 +76,7 @@ async def send_dingtalk(webhook: str, secret: str, text: str):
     timestamp = str(int(time.time() * 1000))
     digest = hmac.new(secret.encode(), f"{timestamp}\n{secret}".encode(), hashlib.sha256).digest()
     params = {"access_token": tokens[0], "timestamp": timestamp, "sign": base64.b64encode(digest).decode()}
-    body = {"msgtype": "markdown", "markdown": {"title": "采集任务需要人工验证", "text": text}}
+    body = {"msgtype": "markdown", "markdown": {"title": title, "text": text}}
     # Retry only connection failures. A lost response may have already delivered the alert.
     transport = httpx.AsyncHTTPTransport(retries=1, trust_env=False)
     async with httpx.AsyncClient(transport=transport, timeout=3, trust_env=False) as client:

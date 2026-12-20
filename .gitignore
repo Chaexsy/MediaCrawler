@@ -123,6 +123,8 @@ celerybeat.pid
 .env
 /deploy/ecs-ssh.txt
 /deploy/钉钉群机器人.txt
+/deploy/数据治理-模型.txt
+governance-*.env
 verification.env
 .venv
 /env/

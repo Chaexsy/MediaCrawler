@@ -140,12 +140,21 @@ class TaskUpdateRequest(TaskCreateRequest):
     expected_fingerprint: str = Field(min_length=64, max_length=64)
 
 
-class SwitchAccountRequest(BaseModel):
+class AccountSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=36)
     request_id: UUID
     expected_fingerprint: str = Field(min_length=64, max_length=64)
     expected_checkpoint_version: int = Field(ge=0)
+
+
+class AssignAccountRequest(AccountSelection):
+    mode: Literal["assign"]
+    expected_account_name: str = Field(min_length=1, max_length=255)
+
+
+class SwitchAccountRequest(AccountSelection):
+    force_qr: bool = False
 
 
 class LeadReviewRequest(BaseModel):
@@ -293,19 +302,36 @@ class CapabilityField(BaseModel):
 class PlatformCapability(BaseModel):
     platform: str
     label: str
+    account_operations: dict[str, str]
+    operation_dependencies: dict[str, list[str]]
     crawler_types: list[str]
     fields: list[CapabilityField]
 
 
-class AccountCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
+class AccountSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    remark: Optional[str] = Field(default=None, max_length=120)
+    operations: Optional[list[Literal["search", "creator", "detail", "comments", "sub_comments",
+                                      "metadata", "media", "schedule"]]] = Field(default=None, max_length=8)
+    daily_budget: Optional[int] = Field(default=None, ge=1, le=100_000_000, strict=True)
+    expires_at: Optional[datetime] = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def check_timezone(cls, value):
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("账号有效期需要时区")
+        return value
+
+
+class AccountCreateRequest(AccountSettings):
     platform: PlatformEnum
     login_type: LoginTypeEnum = LoginTypeEnum.QRCODE
     cookies: Optional[str] = None
 
 
-class AccountUpdateRequest(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+class AccountUpdateRequest(AccountSettings):
     login_type: Optional[LoginTypeEnum] = None
     cookies: Optional[str] = None
     needs_attention: Optional[bool] = None
@@ -316,6 +342,18 @@ class AccountResponse(BaseModel):
     source_id: Optional[str] = None
     last_business_at: Optional[str] = None
     name: str
+    nickname: Optional[str] = None
+    remark: Optional[str] = None
+    operations: list[str] = Field(default_factory=list)
+    available_operations: list[str] = Field(default_factory=list)
+    daily_budget: Optional[int] = None
+    expires_at: Optional[str] = None
+    last_login_at: Optional[str] = None
+    deleted_at: Optional[str] = None
+    cleanup_action: Optional[str] = None
+    cleanup_error: Optional[str] = None
+    login_required: bool = False
+    bound_tasks: list[dict] = Field(default_factory=list)
     platform: str
     login_type: str
     login_status: str
@@ -329,6 +367,7 @@ class AccountResponse(BaseModel):
     restriction_until: Optional[str] = None
     risk_updated_at: Optional[str] = None
     busy: bool = False
+    active_session_id: Optional[str] = None
     last_error: Optional[str] = None
     created_at: str
     updated_at: str

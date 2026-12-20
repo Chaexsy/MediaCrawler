@@ -11,6 +11,7 @@ from database.models import XhsNote
 
 from database import task_mapping as ctx
 from api.services.task_profile import ProfileBusy, locked_profile
+from api.services.task_errors import INTERFACES, PUBLIC_RESPONSE_ERRORS, current_operation
 from api.services.secrets import decrypt_secret
 from api.services.task_store import get_task_repository
 from database import task_models as m
@@ -121,7 +122,8 @@ async def main():
         config.ENABLE_IP_PROXY, config.IP_PROXY_PROVIDER_NAME = True, "static"
     config.XHS_MANUAL_VERIFICATION = task.platform == "xhs" and (await ctx.progress("verification")).get("requested", False)
     config.XHS_FORCE_QR_LOGIN = not config.XHS_MANUAL_VERIFICATION and task.platform == "xhs" and account.login_type == "qrcode" and (
-        task.purpose == "login" or (await ctx.progress("reauth")).get("requested", False)
+        (task.purpose == "login" and settings.get("force_qr", True))
+        or (await ctx.progress("reauth")).get("requested", False)
     )
     crawler = CrawlerFactory.create_crawler(config.PLATFORM)
     with locked_profile(account.profile_path):
@@ -148,9 +150,21 @@ async def main():
                     pass
 
 
+async def run_with_diagnostics():
+    try:
+        await main()
+    except BaseException as exc:
+        # Read the asyncio context here, before run() restores the caller's context.
+        operation = current_operation.get()
+        reason = str(exc) if type(exc).__name__ == "DataFetchError" else ""
+        print("TASK_CONTEXT", operation if operation in INTERFACES else "unknown",
+              reason if reason in PUBLIC_RESPONSE_ERRORS else "", flush=True)
+        raise
+
+
 def run():
     try:
-        asyncio.run(main())
+        asyncio.run(run_with_diagnostics())
         return 0
     except RawArchiveError as exc:
         print(str(exc), file=sys.stderr)
@@ -158,7 +172,7 @@ def run():
     except ctx.BoundaryExit as exc:
         return {"awaiting_login": 21, "controlled": 23, "lost": 23, "proxy_expired": 22,
                 "service_wait": 36, "budget": 37, "authorization": 38, "invalid_response": 39, "pagination_stalled": 40,
-                "risk_wait": 41, "source_budget": 42, "media_disk": 45, "media_storage": 46,
+                "risk_wait": 41, "source_budget": 42, "media_disk": 45, "media_storage": 46, "account_budget": 48,
                 "media_fetch": 47}.get(exc.outcome, 1)
     except ProfileBusy:
         return 24

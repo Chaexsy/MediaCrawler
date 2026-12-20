@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from sqlalchemy import select
 
 from database import task_models as m
+from .task_errors import current_operation, failure_context
 from .task_store import public, report, uid, utcnow
 
 reviewing_request = ContextVar("reviewing_platform_request", default=None)
@@ -67,15 +68,26 @@ async def record(repo, account_id, state, reason, *, task_id=None, shard_id=None
         affected = await members(db, account)
         busy_tasks = set(await db.scalars(select(m.CrawlerTaskShard.task_id).where(
             m.CrawlerTaskShard.account_id.in_(affected), m.CrawlerTaskShard.lease_token.is_not(None))))
+        trigger = await db.get(m.CrawlerTaskShard, shard_id) if shard_id and task_id else None
         for task in await db.scalars(select(m.CrawlerTask).where(m.CrawlerTask.platform == account.platform)):
             if not affected.intersection(json.loads(task.account_ids_json)) and task.task_id not in busy_tasks:
                 continue
             events = json.loads(task.risk_event_ids_json)
+            message = reason
+            if (trigger and task.task_id == task_id == trigger.task_id and trigger.account_id == account_id
+                    and task.purpose == "crawl" and state != "verification"):
+                from .task_notice import enqueue
+
+                operation = current_operation.get()
+                message = trigger.last_error = failure_context(task, trigger, reason, operation)
+                if event.event_id not in events and (not events or task.error_code == "verification"):
+                    enqueue(db, task, trigger, state, operation=operation, until=event.restriction_until,
+                            http_status=(evidence or {}).get("http_status"))
             if event.event_id not in events:
                 task.risk_event_ids_json = json.dumps([*events, event.event_id])
-                report(db, task, reason, "account_risk", "warning", details={
+                report(db, task, message, "account_risk", "warning", details={
                     "risk_event_id": event.event_id, "account_id": account_id, "state": state})
-            task.last_error = reason
+            task.last_error = message
             task.error_code = state
             if retain_session and task.task_id == task_id and json.loads(task.risk_event_ids_json) == [event.event_id]:
                 continue

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 from database import task_models as m
+from .task_errors import GENERIC_RESPONSE_ERROR, INTERFACES, PUBLIC_RESPONSE_ERRORS
 from .task_store import get_task_repository
 
 
@@ -120,6 +121,16 @@ class TaskService:
 
     async def scheduler(self):
         await self.repo.ensure_schema()
+        from .bird_governance import run_periodically
+
+        governance = asyncio.create_task(run_periodically(self.repo))
+        try:
+            await self.schedule_tasks()
+        finally:
+            governance.cancel()
+            await asyncio.gather(governance, return_exceptions=True)
+
+    async def schedule_tasks(self):
         while True:
             await self.repo.tick("scheduler-" + self.worker_id, "scheduler")
             await self.repo.reap_expired(
@@ -141,6 +152,14 @@ class TaskService:
 
     async def run_worker_loop(self):
         await self.repo.ensure_schema()
+        from .task_notice import deliver_notices
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(deliver_notices(self.repo))
+            await self.collect_shards()
+
+    async def collect_shards(self):
+        from .account_lifecycle import process_cleanup
         from tools.browser_environment import browser_ready, diagnose
         record_health()
         await self.repo.register_worker(self.worker_id, socket.gethostname(), os.getpid(),
@@ -157,6 +176,8 @@ class TaskService:
                 await self.repo.update_worker_environment(self.worker_id, environment)
                 recheck_at = time.monotonic() + (3600 if browser_ready(environment) else 60)
                 record_health()
+            if await process_cleanup(self.repo):
+                continue
             shard = await self.repo.claim_shard(self.worker_id)
             if shard:
                 await self.execute(shard)
@@ -168,7 +189,9 @@ class TaskService:
         path = qr_path(token)
         process = None
         reader = None
-        diagnostic = []
+        diagnostic = None
+        operation = None
+        response_error = None
         code = None
         outcome, message = "interrupted", "Worker 已退出"
         try:
@@ -193,14 +216,19 @@ class TaskService:
             )
 
             async def drain():
+                nonlocal diagnostic, operation, response_error
                 pending = b""
                 while chunk := await process.stdout.read(65536):
                     lines = (pending + chunk).split(b"\n")
                     pending = lines.pop()[-1024:]
                     for raw in lines:
                         line = raw.decode("utf-8", "replace").strip()
-                        if re.fullmatch(r"TASK_ERROR [\w]+ [\w.]+ \d+", line):
-                            diagnostic[:] = [line.removeprefix("TASK_ERROR ")]
+                        if line.startswith("TASK_CONTEXT "):
+                            category, _, reason = line.removeprefix("TASK_CONTEXT ").partition(" ")
+                            operation = category if category in INTERFACES else None
+                            response_error = reason if reason in PUBLIC_RESPONSE_ERRORS else None
+                        elif re.fullmatch(r"TASK_ERROR [\w]+ [\w.]+ \d+", line):
+                            diagnostic = line.removeprefix("TASK_ERROR ")
 
             reader = asyncio.create_task(drain())
             control = ""
@@ -248,20 +276,26 @@ class TaskService:
                 36: ("service_wait", "平台暂时不可用，已按服务端要求延后执行"),
                 37: ("paused", "本轮请求预算已用完，请调整预算后继续或手动启动新一轮"),
                 38: ("paused", "请求超出任务授权范围或授权已到期，请核对账号及任务配置"),
-                39: ("failed", "平台返回异常业务结果，未提交当前分页断点，请核对原始响应"),
+                39: ("failed", response_error or GENERIC_RESPONSE_ERROR),
                 40: ("paused", "平台连续返回重复内容或分页游标未推进，已暂停并保留断点"),
                 41: ("risk_wait", "等待同一任务的风险事件处理完成"),
                 42: ("paused", "来源今日共享请求预算已用完，北京时间次日零点后可手动继续"),
                 43: ("failed", "原始响应归档失败，请检查存储后重试"),
                 44: ("failed", "平台网络或服务请求失败，已保留最后成功断点"),
-                45: ("paused", f"图片存储可用空间低于 {os.getenv('CRAWLER_MEDIA_MIN_FREE_GIB', '6')} GiB，清理空间后可继续"),
+                45: ("paused", "图片存储空间不足"),
                 46: ("paused", "MinIO 图片上传或校验失败，请检查存储服务后继续，已保存图片进度"),
                 47: ("paused", "图片下载重试失败，已保存图片进度，请检查网络后继续"),
+                48: ("paused", "账号今日请求额度已用完，北京时间次日零点后可手动继续"),
                 -15: ("interrupted", "子进程被终止"),
                 -9: ("interrupted", "子进程意外退出"),
-            }.get(code, ("failed", "采集失败 " + (diagnostic[0] if diagnostic else f"退出码 {code}")))
+            }.get(code, ("failed", "采集失败 " + (diagnostic or f"退出码 {code}")))
+            if code == 45:
+                from .media_store import disk_warning
+
+                message = disk_warning()
+            operation = {45: "disk", 46: "storage", 47: "media"}.get(code, operation)
             if control == "proxy_expired":
-                outcome, message = "proxy_expired", "代理租约到期或健康检查失败"
+                code, outcome, message = 22, "proxy_expired", "代理租约到期或健康检查失败"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -283,9 +317,9 @@ class TaskService:
                 34: "rate_limited", 35: "target_unavailable", 36: "service_wait", 37: "task_budget",
                 38: "authorization", 39: "business_response", 40: "pagination_stalled",
                 41: "risk_wait", 42: "source_budget", 43: "archive", 44: "transport",
-                45: "media_disk", 46: "media_storage", 47: "media_fetch",
+                45: "media_disk", 46: "media_storage", 47: "media_fetch", 48: "account_budget",
             }.get(code, "worker" if message else None)
-            await self.repo.finish(token, outcome, message, error_code=error_code)
+            await self.repo.finish(token, outcome, message, error_code=error_code, operation=operation)
 
 
 _service = None

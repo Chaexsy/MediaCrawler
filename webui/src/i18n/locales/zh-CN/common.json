@@ -8,11 +8,9 @@
     "error": "错误"
   },
   "sidebar": {
-    "title": "MediaCrawler",
+    "title": "Glimmer",
     "api": "API",
-    "local": "本地",
-    "disclaimer": "仅供个人学习研究使用，禁止商业用途",
-    "license": "查看协议"
+    "local": "本地"
   },
   "action": {
     "loading": "加载中...",

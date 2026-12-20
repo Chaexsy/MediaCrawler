@@ -50,7 +50,16 @@ async def repo(tmp_path, monkeypatch, authorized_test_accounts):
         yield queue
 
 
+async def seed_account(repo, platform="xhs"):
+    async with repo.write() as db:
+        account = repo.new_account(await repo.account_alias(db, platform), platform, "qrcode")
+        db.add(account)
+        return account.account_id
+
+
 async def draft(repo, **values):
+    if "account_ids" not in values:
+        values["account_ids"] = [await seed_account(repo, values.get("platform", "xhs"))]
     return await TaskService(repo).create(
         TaskCreateRequest(**{"name": "采集", "platform": "xhs", "targets": ["第一", "第二"], **values})
     )
@@ -258,6 +267,9 @@ async def test_existing_http_contract_and_capabilities(repo):
                 )
             ).status_code == 422
         req = {"platform": "xhs", "keywords": "demo", "save_option": "sqlite"}
+        assert (await client.post("/api/crawler/start", json=req)).status_code == 400
+        assert (await client.get("/api/accounts")).json() == []
+        req["account_id"] = await seed_account(repo)
         assert (await client.post("/api/crawler/start", json=req)).status_code == 200
         assert (await client.get("/api/crawler/status")).json()["status"] == "running"
         assert (await client.post("/api/crawler/start", json=req)).status_code == 400

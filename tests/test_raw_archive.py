@@ -13,7 +13,7 @@ from sqlalchemy import select
 from api.main import app
 from database import raw_archive, task_mapping
 from database.raw_models import RawResponse
-from tests.test_task_queue import repo, draft
+from tests.test_task_queue import repo, draft, seed_account
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +124,7 @@ async def test_cross_task_search_compares_same_twenty_candidates(repo, monkeypat
         return httpx.Response(200, json={"success": True, "data": data})
 
     monkeypatch.setattr(module, "make_async_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-    accounts = []
+    accounts = [await seed_account(repo)]
     for keyword, count, attempts in (("捡到", 12, 13), ("暂养", 20, expected)):
         monkeypatch.setattr(config, "KEYWORDS", keyword)
         task = await draft(repo, targets=[keyword], account_ids=accounts, savings_mode=mode, enable_comments=False)

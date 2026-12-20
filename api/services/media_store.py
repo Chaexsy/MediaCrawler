@@ -38,10 +38,22 @@ def client():
                  http_client=PoolManager(timeout=Timeout(connect=3, read=25), retries=False))
 
 
+def free_space_gib():
+    return shutil.disk_usage(Path("data") if Path("data").exists() else Path.cwd()).free / 2**30
+
+
 def check_space():
-    minimum = float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6")) * 2**30
-    if shutil.disk_usage(Path("data") if Path("data").exists() else Path.cwd()).free < minimum:
+    if free_space_gib() < float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6")):
         raise ctx.BoundaryExit("media_disk")
+
+
+def disk_warning():
+    try:
+        available = f"剩余 {free_space_gib():.2f} GiB"
+    except OSError:
+        available = "剩余空间读取失败"
+    minimum = float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6"))
+    return f"图片存储空间不足，{available}，暂停阈值 {minimum:g} GiB"
 
 
 def object_keys(row):
@@ -235,7 +247,7 @@ async def drain(get_downloader):
             ).order_by(m.CrawlerMediaJob.result_id).limit(1))
             if not job:
                 return
-            source = await lead_state.grant(db, task, shard)
+            source = await lead_state.grant(db, task, shard, operation="media")
             row = await db.get(ctx.TABLES[task.platform][0], job.result_id)
             if not can_store_media(row):
                 await db.delete(job)
@@ -244,7 +256,7 @@ async def drain(get_downloader):
                 row.media_status = "expired"
                 row.media_updated_at = int(time.time() * 1000)
                 await db.delete(job)
-                report(db, task, "来源授权已变化，原图片地址已失效", "media", "warning", shard.shard_id)
+                report(db, task, "账号权限已变化，原图片地址已失效", "media", "warning", shard.shard_id)
                 continue
             key = (task.platform, job.result_id)
             plan = json.loads(decrypt_secret(job.manifest))

@@ -40,6 +40,19 @@ class _RegionColumns:
     city = Column(String(64), index=True, comment='城市标记')
     region_source = Column(String(32), comment='地区识别来源')
     region_evidence = Column(Text, comment='地区识别依据')
+    bird_category = Column(String(16), index=True, comment='鸟类事件主分类')
+    bird_reward = Column(String(8), comment='丢失寻鸟的酬谢承诺，有偿、无偿或未说明')
+    bird_ai_status = Column(String(12), comment='疑难文本的模型校阅进度')
+    bird_priority = Column(Integer, comment='线索优先级')
+    bird_tags = Column(Text, comment='事件标签')
+    bird_species = Column(String(255), comment='文中提及的鸟种')
+    bird_details = Column(Text, comment='事件证据与特征 JSON')
+    bird_method = Column(String(24), comment='分类方式')
+    bird_review = Column(sa.Boolean, comment='分类需要复核')
+    bird_revision = Column(Integer, comment='治理规则版本')
+    bird_input_hash = Column(String(64))
+    bird_checked_ts = Column(BigInteger)
+    bird_updated_at = Column(BigInteger, comment='分类更新时间')
 
 
 class _TextColumns:

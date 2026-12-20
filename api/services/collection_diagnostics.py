@@ -59,7 +59,7 @@ async def overview(repo):
     now = utcnow()
     day = billing_day(now)
     platforms = {p: {"platform": p, "last_page_at": None, "risk_count": 0, "active_accounts": 0,
-                     **dict.fromkeys(COUNTERS, 0)} for p in ("xhs", "dy", "wb")}
+                     **dict.fromkeys(COUNTERS, 0)} for p in ("xhs", "dy", "wb", "tieba")}
     alerts = []
     roles = await repo.runtime_health()
     if not roles.get("scheduler"):
@@ -71,10 +71,12 @@ async def overview(repo):
         for platform, last in await db.execute(select(task.platform, func.max(task.last_page_at)).where(
                 task.platform.in_(platforms)).group_by(task.platform)):
             platforms[platform]["last_page_at"] = iso(last)
-        rows = await db.execute(select(m.CrawlerSource.platform, *totals(),
-            func.count(func.distinct(case((usage.attempts > 0, usage.account_id)))).label("active_accounts")).join(
-            m.CrawlerSource, usage.source_id == m.CrawlerSource.source_id).where(
-            usage.day == day).group_by(m.CrawlerSource.platform))
+        platform = func.coalesce(m.CrawlerSource.platform, task.platform)
+        rows = await db.execute(select(platform.label("platform"), *totals(),
+            func.count(func.distinct(case((usage.attempts > 0, usage.account_id)))).label("active_accounts"))
+            .select_from(usage).outerjoin(m.CrawlerSource, usage.source_id == m.CrawlerSource.source_id)
+            .outerjoin(task, task.task_id == usage.task_id).where(usage.day == day, platform.in_(platforms))
+            .group_by(platform))
         for row in rows.mappings():
             platforms[row["platform"]].update(row)
         for source in await db.scalars(select(m.CrawlerSource)):
@@ -88,17 +90,18 @@ async def overview(repo):
         for wait in await db.scalars(select(m.CrawlerServiceWait).where(m.CrawlerServiceWait.retry_at > now)):
             alerts.append(dict(code="service_wait", platform=wait.platform, until=iso(wait.retry_at),
                                message="平台服务处于等待期"))
-        risks = await db.execute(select(account.platform, account.name, m.CrawlerRiskEvent).join(
+        risks = await db.execute(select(account.platform, account.name, account.deleted_at, m.CrawlerRiskEvent).join(
             m.CrawlerRiskEvent, m.CrawlerRiskEvent.account_id == account.account_id).where(
             account.platform.in_(platforms), m.CrawlerRiskEvent.resolved_at.is_(None)))
-        for platform, name, event in risks:
+        for platform, name, deleted_at, event in risks:
             platforms[platform]["risk_count"] += 1
             alerts.append(dict(code=event.state, platform=platform, event_id=event.event_id,
-                               account_id=event.account_id, since=iso(event.created_at), until=iso(event.restriction_until),
+                               account_id=event.account_id, deleted=bool(deleted_at),
+                               since=iso(event.created_at), until=iso(event.restriction_until),
                                message=f"{name} · {event.reason}"))
         candidates = await db.execute(select(task.task_id, task.name, task.platform, task.status, task.last_error,
                 task.error_code, task.next_run_at, task.schedule_interval_minutes, task.risk_event_ids_json).where(
-            task.platform.in_(platforms), task.status.in_(("paused", "failed", "interrupted", "awaiting_login"))
+            task.purpose == "crawl", task.platform.in_(platforms), task.status.in_(("paused", "failed", "interrupted", "awaiting_login"))
             | (task.next_run_at <= now)))
         for row in candidates:
             details = dict(platform=row.platform, task_id=row.task_id)

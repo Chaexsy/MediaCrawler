@@ -9,7 +9,7 @@ from api.main import app
 from api.schemas.tasks import TaskUpdateRequest
 from api.services.task_service import TaskService
 from database import task_mapping as ctx
-from tests.test_task_queue import repo, draft
+from tests.test_task_queue import repo, draft, seed_account
 
 
 def edit_request(task, **changes):
@@ -34,6 +34,7 @@ def edit_request(task, **changes):
 async def test_unlimited_default_exceeds_fifteen_across_keywords(repo, monkeypatch, quota):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/api/tasks", json={
+            "account_ids": [await seed_account(repo)],
             "name": "不限量", "platform": "xhs", "targets": ["first", "second"], **quota,
         })
         assert response.status_code == 201

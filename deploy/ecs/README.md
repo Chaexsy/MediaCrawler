@@ -8,8 +8,8 @@
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o IdentitiesOnly=yes -i "$env:USERPROFILE\.ssh\birdie_ecs_ed25519" -L 127.0.0.1:8790:127.0.0.1:8790 brand@10.101.2.39
 ```
 
-1. 在「账号中心」选择已有账号，或添加账号并点击「扫码登录」。任务详情展示平台返回的二维码。用平台 App 扫码并在手机上确认，平台校验成功后工作台更新账号状态。
-2. 在「任务看板」点击「新建任务」，选择平台、账号和目标，保存后点击「开始」。暂停、停止后均可点击「继续」沿用断点。「从头开始」会清空该任务的进度和结果归属，历史平台数据仍可查询。
+1. 在「账号中心」点击「添加账号」，选择平台和允许操作，点击「扫码登录」。系统优先显示平台昵称，支持备注名。高级设置可选填每日请求上限和有效期。收起登录弹窗后可点「查看验证」重新打开。
+2. 在「任务管理」点击「新建任务」，选择平台、已有账号和目标，保存后点击「开始」。任务列表和统计按 `purpose=crawl` 查询采集任务。暂停、停止后均可点击「继续」沿用断点。「从头开始」会清空该任务的进度和结果归属，历史平台数据仍可查询。
 3. 在「数据管理」按平台、任务、关键词或采集账号筛选，选择「内容」或「评论」可预览、导出。查看迁移前的记录时选择「全部数据（含历史）」和「全部账号」。
 
 ## 原始响应留存
@@ -99,7 +99,11 @@ Worker 在人工验证窗口就绪时向「家人」群的加签机器人发送�
 
 网关通过 `birdie-internal` 连接 `birdie-return-home-crawler-api-1:8080`，只转发 `GET /verify`、页面声明的 `GET /verify/assets/` 资源、`POST /api/verification/mobile`、`POST /api/verification/mobile/control` 和 `WSS /api/verification/mobile/frames`。裸地址只显示打开方式。完整链接中的 `#` 片段包含短期操作权限，HTTP 使用 Bearer，WebSocket 在首条消息提交凭证。只在群内打开完整链接。
 
-任务列表和详情提供「暂停并切换账号」。全部分片退出后可选择同平台空闲账号。专用切换接口校验配置指纹、检查点版本和幂等请求编号，更新未完成分片并保持暂停。已完成分片、任务轮次、时间基准、已有数据及首次采集账号保留。未完成分页从配置起始页重扫，任务映射负责去重。任务关联的待处理风险需独立确认。
+任务列表和详情提供「暂停并切换账号」。全部分片退出后按名称选择同平台账号，点击「确认切换」。工作台调用 `POST /api/tasks/{task_id}/switch-account`，传入 `mode=assign`、`account_id`、`expected_account_name`、`request_id`、`expected_fingerprint` 和 `expected_checkpoint_version`。服务端核对账号名称、占用、风险、配置和进度，保存后任务保持暂停。旧客户端仍可先调用 `POST /api/tasks/{task_id}/switch-account/login`，使用相同请求编号提交原有的登录验证式切换。
+
+切换只更新账号分配和未完成分片的分页断点。已完成分片、任务轮次、时间基准、已有数据及首次采集账号保留。开始或继续时校验账号操作范围、有效期、风险和额度，已绑定共享规则的账号同时执行共享限制。未完成分页从配置起始页重扫，任务映射负责去重。
+
+「登出」会暂停关联任务，等待所有分片退出，由 Worker 清理 Glimmer 本地登录数据并保留绑定。未登录账号可移入回收站，恢复时仅恢复配置，需重新扫码并在任务中选择账号。清理失败时在账号列表点击「重试清理」。发布过程不自动导入旧浏览器目录，回滚时应隔离已登出或删除的旧会话。
 
 新增接口包括 `POST /api/tasks/{task_id}/switch-account`、`GET /api/accounts/{account_id}/risk-events`、`POST /api/accounts/{account_id}/risk-review` 和 `GET /api/workers/{instance}/environment`。迁移版本为 `20261208_browser_accounts_01`。
 

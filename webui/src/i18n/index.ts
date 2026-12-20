@@ -8,7 +8,7 @@ import zhConfig from './locales/zh-CN/config.json'
 import zhTerminal from './locales/zh-CN/terminal.json'
 import zhData from './locales/zh-CN/data.json'
 import zhEnv from './locales/zh-CN/env.json'
-import zhLicense from './locales/zh-CN/license.json'
+import zhAuthor from './locales/zh-CN/author.json'
 
 // 英文翻译
 import enCommon from './locales/en-US/common.json'
@@ -16,7 +16,7 @@ import enConfig from './locales/en-US/config.json'
 import enTerminal from './locales/en-US/terminal.json'
 import enData from './locales/en-US/data.json'
 import enEnv from './locales/en-US/env.json'
-import enLicense from './locales/en-US/license.json'
+import enAuthor from './locales/en-US/author.json'
 
 const resources = {
   'zh-CN': {
@@ -25,7 +25,7 @@ const resources = {
     terminal: zhTerminal,
     data: zhData,
     env: zhEnv,
-    license: zhLicense,
+    author: zhAuthor,
   },
   'en-US': {
     common: enCommon,
@@ -33,7 +33,7 @@ const resources = {
     terminal: enTerminal,
     data: enData,
     env: enEnv,
-    license: enLicense,
+    author: enAuthor,
   },
 }
 

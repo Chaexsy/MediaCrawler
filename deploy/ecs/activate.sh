@@ -135,16 +135,9 @@ elif [[ $revision != current ]]; then
   echo 'Unexpected Alembic revision check output' >&2; false
 fi
 # Task deletion removes exclusively owned results and task metadata.
-for table in crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_query_hits crawler_content_changes crawler_account_switches crawler_task_runs crawler_media_jobs xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
+for table in crawler_accounts crawler_sources crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_query_hits crawler_content_changes crawler_account_switches crawler_task_runs crawler_media_jobs xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
   admin_sql "GRANT DELETE ON media_crawler.$table TO $app_account"
 done
-if [[ -d $root/shared/browser_data/xhs_user_data_dir && ! -d $root/shared/browser_data/accounts/xhs ]]; then
-  profile_backup=$root/backups/xhs_profile_${MEDIACRAWLER_RELEASE}_$(date -u +%Y%m%dT%H%M%SZ).tar.gz
-  tar -C "$root/shared/browser_data" -czf "$profile_backup" xhs_user_data_dir
-  gzip -t "$profile_backup"
-  sha256sum "$profile_backup" > "$profile_backup.sha256"
-fi
-"${compose[@]}" run --no-deps --rm -T worker python -m deploy.ecs.import_profile
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120
 curl -fsS http://127.0.0.1:8790/api/health | python3 -c 'import sys,json; h=json.load(sys.stdin);print(h);assert h["workers"]>=2 and h["schedulers"]>=1 and h["database"]=="mysql"'
 curl -fsS 'http://127.0.0.1:8790/api/data/records?platform=xhs&limit=1' | python3 -c 'import sys,json; print("Queryable notes",json.load(sys.stdin)["total"])'

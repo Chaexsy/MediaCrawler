@@ -242,6 +242,8 @@ export interface TaskCreatePayload {
 export interface Capability {
   platform: string
   label: string
+  account_operations: Record<string, string>
+  operation_dependencies: Record<string, string[]>
   crawler_types: string[]
   post_filters?: string[]
   fields: {
@@ -253,6 +255,18 @@ export interface Capability {
 }
 
 export interface AccountRecord {
+  nickname: string | null
+  remark: string | null
+  operations: string[]
+  available_operations: string[]
+  bound_tasks: { task_id: string; name: string; status: string; scheduled: boolean }[]
+  last_login_at: string | null
+  expires_at: string | null
+  daily_budget: number | null
+  deleted_at: string | null
+  cleanup_action: 'logout' | 'delete' | null
+  cleanup_error: string | null
+  login_required: boolean
   source_id: string | null
   last_business_at: string | null
   cooldown_until: string | null
@@ -260,6 +274,7 @@ export interface AccountRecord {
   risk_reason: string | null
   restriction_until: string | null
   busy: boolean
+  active_session_id: string | null
   account_id: string
   name: string
   platform: string
@@ -270,6 +285,10 @@ export interface AccountRecord {
   needs_attention: boolean
   last_error: string | null
   last_verified_at: string | null
+}
+
+export function accountLabel(account: AccountRecord) {
+  return account.remark && !account.nickname ? `${account.name}（${account.remark}）` : account.name
 }
 
 export interface ProxyPoolRecord {
@@ -283,6 +302,7 @@ export interface ProxyPoolRecord {
 
 export const taskApi = {
   list: (params?: {
+    purpose?: 'crawl' | 'login' | 'health'
     status?: string
     platform?: string
     keyword?: string
@@ -321,12 +341,18 @@ export const taskApi = {
 export const accountApi = {
   list: (platform?: string) =>
     api.get<AccountRecord[]>('/accounts', { params: { platform } }),
-  create: (payload: { name: string; platform: string; login_type: string }) =>
-    api.post('/accounts', payload),
+  create: (payload: { platform: string; operations: string[]; remark: string; daily_budget: number | null; expires_at: string | null }) =>
+    api.post<AccountRecord>('/accounts', payload),
   update: (accountId: string, payload: Record<string, unknown>) =>
     api.patch(`/accounts/${accountId}`, payload),
-  login: (accountId: string) => api.post(`/accounts/${accountId}/login`),
-  health: (accountId: string) => api.post(`/accounts/${accountId}/health`),
+  login: (accountId: string) => api.post<TaskRecord>(`/accounts/${accountId}/login`),
+  health: (accountId: string) => api.post<TaskRecord>(`/accounts/${accountId}/health`),
+  logout: (id: string) => api.post(`/accounts/${id}/logout`),
+  delete: (id: string) => api.delete(`/accounts/${id}`),
+  trash: () => api.get<AccountRecord[]>('/accounts', { params: { status: 'deleted' } }),
+  restore: (id: string) => api.post(`/accounts/${id}/restore`),
+  purge: (id: string) => api.delete(`/accounts/${id}/purge`),
+  empty: () => api.delete('/accounts/trash'),
 }
 
 export const proxyPoolApi = {

@@ -24,7 +24,7 @@ from media_platform.douyin.exception import DataFetchError
 from media_platform.weibo.client import WeiboClient
 from media_platform.weibo.core import WeiboCrawler
 from media_platform.xhs.client import XiaoHongShuClient
-from tests.test_browser_accounts import account, request
+from tests.test_browser_accounts import account, verified_request
 from tests.test_task_queue import draft, repo
 from tools.request_guard import AccountCoolingDown, RequestGuard, human_review, retry_seconds
 
@@ -50,7 +50,7 @@ async def test_schedule_after_two_switches_and_stale_queued_assignment(repo, mon
     for _ in range(2):
         target = await account(repo, platform)
         task = await repo.get_task(tid)
-        switched = await switch_account(repo, tid, request(task, target.account_id))
+        switched = await switch_account(repo, tid, await verified_request(repo, task, target.account_id))
         assert switched["status"] == "paused"
         assert switched["shards"][0]["account_id"] == first["account_id"]
     await repo.action(tid, "resume")

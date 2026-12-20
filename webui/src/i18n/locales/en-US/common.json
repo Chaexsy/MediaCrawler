@@ -8,11 +8,9 @@
     "error": "ERROR"
   },
   "sidebar": {
-    "title": "MediaCrawler",
+    "title": "Glimmer",
     "api": "API",
-    "local": "LOCAL",
-    "disclaimer": "For personal learning only, commercial use prohibited",
-    "license": "License"
+    "local": "LOCAL"
   },
   "action": {
     "loading": "Loading...",

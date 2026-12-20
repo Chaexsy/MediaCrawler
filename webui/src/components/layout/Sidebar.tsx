@@ -1,18 +1,14 @@
-import { Bug, Wifi, AlertTriangle, Github } from 'lucide-react'
+import { Wifi, Github } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import glimmerLogo from '@/assets/glimmer.png'
 import { Badge } from '@/components/ui/badge'
 import { useCrawlerStore } from '@/store/crawlerStore'
 import { useCrawlerStatus } from '@/hooks/useCrawler'
 import { LanguageSwitch } from './LanguageSwitch'
 import { ThemeToggle } from './ThemeToggle'
 
-interface SidebarProps {
-  onShowDisclaimer?: () => void
-}
-
-export function Sidebar({ onShowDisclaimer }: SidebarProps) {
+export function Sidebar() {
   const { t } = useTranslation()
-  const { t: tLicense } = useTranslation('license')
   const status = useCrawlerStore((state) => state.status)
 
   // Poll status
@@ -25,9 +21,9 @@ export function Sidebar({ onShowDisclaimer }: SidebarProps) {
       <div className="h-full px-4 flex items-center justify-between">
         {/* Left: Logo and GitHub Star */}
         <div className="flex items-center gap-3">
-          <Bug className="w-5 h-5 text-cyber-neon-cyan" />
+          <img src={glimmerLogo} alt="" className="w-6 h-6 rounded-md" />
           <span className="font-mono font-bold text-cyber-text-primary tracking-wider text-sm">
-            MediaCrawler
+            {t('sidebar.title')}
           </span>
           <a
             href="https://github.com/NanmiCoder/MediaCrawler"
@@ -47,22 +43,6 @@ export function Sidebar({ onShowDisclaimer }: SidebarProps) {
             <span className="w-2 h-2 bg-cyber-neon-green rounded-full shadow-glow-green-sm animate-pulse-fast" />
           )}
         </div>
-
-        {/* Center: Warning Text */}
-        <button
-          onClick={onShowDisclaimer}
-          className="flex items-center gap-3 px-4 py-1.5 rounded-lg border border-cyber-neon-orange/50 bg-cyber-neon-orange/10 hover:bg-cyber-neon-orange/20 transition-all cursor-pointer"
-        >
-          <AlertTriangle className="w-4 h-4 text-cyber-neon-orange flex-shrink-0" />
-          <div className="flex items-center gap-4 text-xs font-mono">
-            <span className="text-cyber-neon-orange">
-              <span className="text-cyber-neon-pink font-bold">1.</span> {tLicense('content.line1')}
-            </span>
-            <span className="text-cyber-neon-orange">
-              <span className="text-cyber-neon-pink font-bold">2.</span> {tLicense('content.line2')}
-            </span>
-          </div>
-        </button>
 
         {/* Right: Actions and Status */}
         <div className="flex items-center gap-3">

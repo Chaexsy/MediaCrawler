@@ -35,6 +35,7 @@ from tenacity import (
 from tools.httpx_util import make_async_client
 
 import config
+from api.services.task_errors import XHS_SEARCH_PATH, empty_xhs_search_end
 from database import raw_archive
 from database import task_mapping as managed
 from base.base_crawler import AbstractApiClient
@@ -260,8 +261,12 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                     card = items[0].get("note_card") if items else None
                     if items and (not isinstance(card, dict) or not expected or card.get("note_id") != expected):
                         raise DataFetchError("原请求未返回目标笔记")
-                elif path.endswith("/search/notes") and not isinstance(result.get("items"), list):
-                    raise DataFetchError("原搜索未返回笔记列表")
+                elif path.endswith("/search/notes"):
+                    # XHS can omit items entirely on the empty page after the last hit.
+                    if not manual_confirmation.get() and empty_xhs_search_end(data):
+                        result = {**result, "items": []}
+                    if not isinstance(result.get("items"), list):
+                        raise DataFetchError("小红书搜索响应缺少有效的笔记列表")
                 elif "/comment/" in path and not isinstance(result.get("comments"), list):
                     raise DataFetchError("原请求未返回评论列表")
                 elif path.endswith("/user_posted") and not isinstance(result.get("notes"), list):
@@ -391,6 +396,10 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             self_info: Dict = await self.query_self()
             if self_info and self_info.get("data", {}).get("result", {}).get("success"):
                 ping_flag = True
+                data = self_info["data"]
+                profile = data.get("basic_info") or data.get("user_info") or data
+                if isinstance(profile, dict):
+                    self.login_nickname = profile.get("nickname") or profile.get("nick_name")
         except (IPBlockError, PlatformAccessError):
             raise
         except Exception as e:
@@ -441,7 +450,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         Returns:
 
         """
-        uri = "/api/sns/web/v1/search/notes"
+        uri = XHS_SEARCH_PATH
         data = {
             "keyword": keyword,
             "page": page,

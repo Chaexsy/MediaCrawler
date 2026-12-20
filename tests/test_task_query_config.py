@@ -14,7 +14,7 @@ from api.services.task_service import TaskService
 from api.services import task_results
 from config.task_filters import rejection_reason, search_queries
 from database import task_mapping as ctx, task_models as m
-from tests.test_task_queue import repo, draft
+from tests.test_task_queue import repo, draft, seed_account
 
 GROUPS = [
     {"operator": "all", "terms": ["鹦鹉", "主人"]},
@@ -123,6 +123,7 @@ def test_city_aliases_and_legacy_filters():
 async def test_group_shards_admission_and_window_resume(repo, monkeypatch):
     task = await TaskService(repo).create(
         TaskCreateRequest(
+            account_ids=[await seed_account(repo)],
             platform="xhs",
             filters={
                 "keyword_groups": GROUPS,

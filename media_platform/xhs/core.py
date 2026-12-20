@@ -44,6 +44,7 @@ from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import utils
+from tools.account_identity import confirm_login
 from tools.request_guard import guarded_navigation
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
@@ -206,7 +207,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
             await login_obj.begin()
             if managed.active() and not await self._check_login_state():
                 raise managed.BoundaryExit("awaiting_login")
-        if await managed.login_state(True):
+        if await confirm_login("xhs", self.xhs_client, self.context_page):
             return
         await managed.pending_images(self._get_media_downloader)
         crawler_type_var.set(config.CRAWLER_TYPE)

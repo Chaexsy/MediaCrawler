@@ -17,7 +17,7 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 """
-MediaCrawler WebUI API Server
+Glimmer WebUI API Server
 Start command: uvicorn api.main:app --port 8080 --reload
 Or: python -m api.main
 """
@@ -41,8 +41,8 @@ from .services.task_service import get_task_service
 PROJECT_ROOT = Path(__file__).parent.parent
 
 app = FastAPI(
-    title="MediaCrawler WebUI API",
-    description="API for controlling MediaCrawler from WebUI",
+    title="Glimmer WebUI API",
+    description="API for the Glimmer dashboard",
     version="1.0.0"
 )
 
@@ -124,7 +124,7 @@ async def serve_frontend():
     if os.path.exists(index_path):
         return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
     return {
-        "message": "MediaCrawler WebUI API",
+        "message": app.title,
         "version": "1.0.0",
         "docs": "/docs",
         "note": "WebUI not found, please build it first: cd webui && npm run build"
@@ -143,7 +143,7 @@ async def health_check():
 
 @app.get("/api/env/check")
 async def check_environment():
-    """Check if MediaCrawler environment is configured correctly"""
+    """Check if the Glimmer environment is configured correctly."""
     try:
         # Run uv run main.py --help command to check environment
         # Use PROJECT_ROOT so it works regardless of where uvicorn was started
@@ -173,7 +173,7 @@ async def check_environment():
         if process.returncode == 0:
             return {
                 "success": True,
-                "message": "MediaCrawler environment configured correctly",
+                "message": "Glimmer environment configured correctly",
                 "output": stdout.decode("utf-8", errors="ignore")[:500]  # Truncate to first 500 characters
             }
         else:

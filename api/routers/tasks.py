@@ -1,7 +1,10 @@
 """Persistent task management, account sessions, proxy inventory and database results."""
 
+import hmac
+import os
 from typing import Literal, Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, Field, ConfigDict
 from fastapi.responses import FileResponse, StreamingResponse, Response
 from sqlalchemy import select, func
 
@@ -9,6 +12,7 @@ from api.schemas.tasks import (
     AccountCreateRequest,
     AccountUpdateRequest,
     AccountResponse,
+    AssignAccountRequest,
     TaskCreateRequest,
     TaskUpdateRequest,
     TaskResponse,
@@ -22,12 +26,14 @@ from api.schemas.tasks import (
     LeadReviewRequest,
     SourceRequest,
 )
-from api.services import collection_diagnostics, lead_review, proxy_service, source_control, task_results
+from api.services import account_lifecycle, collection_diagnostics, lead_review, proxy_service, source_control, task_results
 from api.services.task_service import get_task_service, find_qr
-from api.services.task_store import public
+from api.services.task_store import active_account_sessions, public
 from api.services.secrets import encrypt_secret
 from config.capabilities import capabilities, PLATFORMS
 from database import task_models as m
+from database.bird_classification import Category, Reward
+from api.services import bird_governance, governance_monitor
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 accounts_router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -42,6 +48,7 @@ ResultKind = Literal["content", "comments", "dynamics"]
 LeadPlatform = Literal["xhs", "dy", "wb"]
 LeadStatus = Literal["pending", "review", "verified", "resolved", "dismissed", "withdrawn"]
 Action = Literal["start", "pause", "resume", "stop", "retry", "reset", "run"]
+Purpose = Literal["crawl", "login", "health"]
 
 
 async def checked(result):
@@ -57,12 +64,13 @@ async def checked(result):
 async def list_tasks(
     status: Optional[str] = None,
     platform: Optional[str] = None,
+    purpose: Optional[Purpose] = None,
     keyword: Optional[str] = Query(None, max_length=255),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
     items, total = await repo.list_tasks(
-        status=status, platform=platform, keyword=keyword, limit=limit, offset=offset
+        status=status, platform=platform, keyword=keyword, purpose=purpose, limit=limit, offset=offset
     )
     return dict(items=items, total=total, limit=limit, offset=offset)
 
@@ -73,17 +81,21 @@ async def create_task(request: TaskCreateRequest):
 
 
 @router.get("/summary")
-async def task_summary():
+async def task_summary(purpose: Optional[Purpose] = None):
     await repo.ensure_schema()
+    filters = [m.CrawlerTask.status != "archived"]
+    if purpose:
+        filters.append(m.CrawlerTask.purpose == purpose)
     async with repo.sessions() as db:
         counts = dict(
             (
                 await db.execute(
-                    select(m.CrawlerTask.status, func.count()).where(m.CrawlerTask.status != "archived").group_by(m.CrawlerTask.status)
+                    select(m.CrawlerTask.status, func.count()).where(*filters).group_by(m.CrawlerTask.status)
                 )
             ).all()
         )
         blocked = await db.scalar(select(func.count()).select_from(m.CrawlerTask).where(
+            *filters,
             m.CrawlerTask.status.in_(("paused", "pausing")),
             m.CrawlerTask.error_code.is_not(None) | (m.CrawlerTask.risk_event_ids_json != "[]")))
     return {
@@ -121,8 +133,14 @@ async def delete_task(task_id: str, delete_results: bool = False):
     return await checked(remove(repo, task_id, delete_task=True, delete_results=delete_results))
 
 
+@router.post("/{task_id}/switch-account/login", response_model=TaskResponse)
+async def login_before_switch(task_id: str, request: SwitchAccountRequest):
+    from api.services.account_switch import start_switch_login
+    return await checked(start_switch_login(repo, task_id, request))
+
+
 @router.post("/{task_id}/switch-account", response_model=TaskResponse)
-async def switch_task_account(task_id: str, request: SwitchAccountRequest):
+async def switch_task_account(task_id: str, request: SwitchAccountRequest | AssignAccountRequest):
     from api.services.account_switch import switch_account
     return await checked(switch_account(repo, task_id, request))
 
@@ -170,14 +188,89 @@ async def diagnostics():
     return await collection_diagnostics.overview(repo)
 
 
+def governance_access(authorization: str = Header(default="")):
+    token = os.getenv("BIRD_GOVERNANCE_TOKEN")
+    if not token or not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(403, "需要运营授权")
+
+
+class GovernanceControl(BaseModel):
+    action: Literal["pause", "resume", "retry"]
+    operator: str = Field(min_length=1, max_length=64)
+
+
+class GovernanceReviewDecision(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    platform: ResultPlatform
+    kind: ResultKind
+    record_id: int = Field(gt=0)
+    category: Category
+    reward: Reward | None = None
+    updated_at: int | None = None
+    source_ts: int | None = None
+
+
+class GovernanceReviewRequest(BaseModel):
+    items: list[GovernanceReviewDecision] = Field(min_length=1, max_length=100)
+    operator: str = Field(min_length=1, max_length=64)
+
+
+@capabilities_router.get("/internal/governance", dependencies=[Depends(governance_access)], include_in_schema=False)
+async def governance_status():
+    return await governance_monitor.snapshot(repo)
+
+
+@capabilities_router.post("/internal/governance", dependencies=[Depends(governance_access)], include_in_schema=False)
+async def governance_control(command: GovernanceControl):
+    await governance_monitor.control(repo, command.action, command.operator)
+    return await governance_monitor.snapshot(repo)
+
+
+@capabilities_router.get("/internal/governance/review-queue", dependencies=[Depends(governance_access)], include_in_schema=False)
+async def governance_review_queue(
+    platform: ResultPlatform | None = None,
+    kind: ResultKind | None = None,
+    error_code: str | None = Query(None, max_length=64),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    return await bird_governance.review_queue(repo, platform, kind, error_code, limit, offset)
+
+
+@capabilities_router.post("/internal/governance/review", dependencies=[Depends(governance_access)], include_in_schema=False)
+async def governance_review(request: GovernanceReviewRequest):
+    return await bird_governance.review_batch(
+        repo, [item.model_dump() for item in request.items], request.operator
+    )
+
+
+class BirdReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    category: Category
+    reward: Reward | None = None
+    reason: str = Field(min_length=1, max_length=300)
+    updated_at: int | None
+    source_ts: int | None
+
+
+@capabilities_router.post("/data/records/{platform}/{kind}/{result_id}/category")
+async def review_category(platform: ResultPlatform, kind: ResultKind, result_id: int, request: BirdReview):
+    return await checked(bird_governance.review(repo, platform, kind, result_id, request))
+
+
+def bird_filters(bird_category: Optional[Category] = None, bird_reward: Optional[Reward] = None, bird_review: Optional[bool] = None,
+                 priority_first: bool = False):
+    return dict(bird_category=bird_category, bird_reward=bird_reward, bird_review=bird_review, priority_first=priority_first)
+
+
 async def query_results(platform, kind, tid, keyword, account_id, limit, offset, fmt=None, province=None, city=None,
-                        lead_status=None, deduplicate=False):
+                        lead_status=None, deduplicate=False, **filters):
     if platform not in task_results.RESULT_TABLES:
         raise HTTPException(422, "该平台结果请通过历史文件查看")
     if kind == "dynamics" and (platform != "bili" or tid or account_id):
         raise HTTPException(422, "动态查询适用于哔哩哔哩的历史数据")
     query, fields = task_results.statement(platform, kind, tid, keyword, account_id, province=province, city=city,
-                                           lead_status=lead_status, deduplicate=deduplicate)
+                                           lead_status=lead_status, deduplicate=deduplicate, **filters)
     if fmt:
         return StreamingResponse(
             task_results.export(repo, query, fields, fmt),
@@ -192,6 +285,7 @@ async def query_results(platform, kind, tid, keyword, account_id, limit, offset,
 @router.get("/{task_id}/results")
 async def results(
     task_id: str,
+    filters: dict = Depends(bird_filters),
     kind: Kind = "content",
     deduplicate: bool = False,
     lead_status: Optional[LeadStatus] = None,
@@ -205,13 +299,14 @@ async def results(
     task = await get_task(task_id)
     return await query_results(
         task["platform"], kind, task_id, keyword, account_id, limit, offset, province=province, city=city,
-        lead_status=lead_status, deduplicate=deduplicate,
+        lead_status=lead_status, deduplicate=deduplicate, **filters,
     )
 
 
 @router.get("/{task_id}/export")
 async def export(
     task_id: str,
+    filters: dict = Depends(bird_filters),
     kind: Kind = "content",
     deduplicate: bool = False,
     lead_status: Optional[LeadStatus] = None,
@@ -223,12 +318,13 @@ async def export(
 ):
     task = await get_task(task_id)
     return await query_results(
-        task["platform"], kind, task_id, keyword, account_id, 0, 0, format, province, city, lead_status, deduplicate
+        task["platform"], kind, task_id, keyword, account_id, 0, 0, format, province, city, lead_status, deduplicate, **filters
     )
 
 
 @capabilities_router.get("/data/records")
 async def records(
+    filters: dict = Depends(bird_filters),
     platform: ResultPlatform = "xhs",
     kind: ResultKind = "content",
     deduplicate: bool = False,
@@ -242,11 +338,12 @@ async def records(
     format: Optional[Literal["csv", "json"]] = None,
 ):
     return await query_results(platform, kind, None, keyword, account_id, limit, offset, format, province, city,
-                               lead_status, deduplicate)
+                               lead_status, deduplicate, **filters)
 
 
 @capabilities_router.get("/data/regions")
 async def region_options(
+    filters: dict = Depends(bird_filters),
     platform: ResultPlatform = "xhs",
     kind: ResultKind = "content",
     lead_status: Optional[LeadStatus] = None,
@@ -260,10 +357,10 @@ async def region_options(
         platform = task["platform"]
     if kind == "dynamics" and (platform != "bili" or task_id or account_id):
         raise HTTPException(422, "动态查询适用于哔哩哔哩的历史数据")
-    query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, lead_status=lead_status)
+    query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, lead_status=lead_status, **filters)
     options = await task_results.regions(repo, query)
     if province:
-        query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, province=province, lead_status=lead_status)
+        query, _ = task_results.statement(platform, kind, task_id, keyword, account_id, province=province, lead_status=lead_status, **filters)
         options["cities"] = (await task_results.regions(repo, query))["cities"]
     return options
 
@@ -362,16 +459,8 @@ async def update_source(source_id: str, request: SourceRequest):
 
 
 @accounts_router.get("", response_model=list[AccountResponse])
-async def accounts(platform: Optional[str] = None):
-    async with repo.sessions() as db:
-        q = select(m.CrawlerAccount).order_by(m.CrawlerAccount.created_at.desc())
-        if platform:
-            q = q.where(m.CrawlerAccount.platform == platform)
-        busy = set(await db.scalars(select(m.CrawlerTaskShard.account_id).where(m.CrawlerTaskShard.lease_token.is_not(None))))
-        if busy:
-            sources = select(m.CrawlerAccount.source_id).where(m.CrawlerAccount.account_id.in_(busy))
-            busy.update(await db.scalars(select(m.CrawlerAccount.account_id).where(m.CrawlerAccount.source_id.in_(sources))))
-        return [{**public(row, {"encrypted_cookies"}), "busy": row.account_id in busy} for row in await db.scalars(q)]
+async def accounts(platform: Optional[str] = None, status: Literal["active", "deleted"] = "active"):
+    return await account_lifecycle.inventory(repo, platform, status == "deleted")
 
 
 @accounts_router.post("", response_model=AccountResponse, status_code=201)
@@ -381,22 +470,25 @@ async def create_account(request: AccountCreateRequest):
     if request.platform.value not in PLATFORMS or request.login_type.value == "phone":
         raise HTTPException(422, "请选择受支持的平台和扫码或 Cookie 登录")
     async with repo.write() as db:
+        name = await checked(repo.account_alias(db, request.platform.value, request.name))
         try:
             row = repo.new_account(
-                request.name, request.platform.value, request.login_type.value, request.cookies
+                name, request.platform.value, request.login_type.value, request.cookies
             )
+            row.login_required = row.login_type == "qrcode"
+            source_control.configure_account(db, row, request, create=True)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         db.add(row)
         await db.flush()
-        return public(row, {"encrypted_cookies"})
+        return account_lifecycle.account_view(row, await db.get(m.CrawlerSource, row.source_id))
 
 
 @accounts_router.patch("/{account_id}", response_model=AccountResponse)
 async def update_account(account_id: str, request: AccountUpdateRequest):
     async with repo.write() as db:
         row = await db.get(m.CrawlerAccount, account_id)
-        if not row:
+        if not row or row.deleted_at:
             raise HTTPException(404, "账号不存在")
         busy = await db.scalar(
             select(m.CrawlerTaskShard.shard_id)
@@ -406,12 +498,12 @@ async def update_account(account_id: str, request: AccountUpdateRequest):
             )
             .limit(1)
         )
-        if busy:
-            raise HTTPException(409, "请先停止使用该账号的任务")
+        if row.cleanup_action or busy or account_id in await active_account_sessions(db):
+            raise HTTPException(409, "该账号正在使用中，请在空闲后编辑")
         if request.login_type and request.login_type.value == "phone":
             raise HTTPException(422, "请选择扫码或 Cookie 登录")
-        if request.name:
-            row.name = request.name
+        if request.name is not None:
+            row.name = await checked(repo.account_alias(db, row.platform, request.name, exclude_id=account_id))
         if request.login_type:
             row.login_type = request.login_type.value
         if request.cookies is not None:
@@ -423,7 +515,40 @@ async def update_account(account_id: str, request: AccountUpdateRequest):
             row.needs_attention = False
         if request.needs_attention is not None:
             row.needs_attention = request.needs_attention
-        return public(row, {"encrypted_cookies"})
+        try:
+            source_control.configure_account(db, row, request, create=row.platform == "tieba" and not row.source_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if "remark" in request.model_fields_set:
+            from database.account_names import refresh_name
+            await refresh_name(db, row)
+        await db.flush()
+        return account_lifecycle.account_view(row, await db.get(m.CrawlerSource, row.source_id) if row.source_id else None)
+
+
+@accounts_router.delete("/trash")
+async def empty_trash():
+    return await checked(account_lifecycle.purge(repo))
+
+
+@accounts_router.post("/{account_id}/logout", status_code=202)
+async def logout_account(account_id: str):
+    return await checked(account_lifecycle.request_cleanup(repo, account_id, "logout"))
+
+
+@accounts_router.delete("/{account_id}", status_code=202)
+async def trash_account(account_id: str):
+    return await checked(account_lifecycle.request_cleanup(repo, account_id, "delete"))
+
+
+@accounts_router.post("/{account_id}/restore")
+async def restore_account(account_id: str):
+    return await checked(account_lifecycle.restore(repo, account_id))
+
+
+@accounts_router.delete("/{account_id}/purge")
+async def purge_account(account_id: str):
+    return await checked(account_lifecycle.purge(repo, account_id))
 
 
 @accounts_router.get("/{account_id}/qrcode")
@@ -447,10 +572,12 @@ async def account_risk_review(account_id: str, request: RiskReviewRequest):
 async def session_task(account_id: str, purpose: Literal["login", "health"]):
     async with repo.sessions() as db:
         acc = await db.get(m.CrawlerAccount, account_id)
-        if not acc:
+        if not acc or acc.deleted_at:
             raise HTTPException(404, "账号不存在")
+        if acc.cleanup_action:
+            raise HTTPException(409, "账号正在清理，请稍后重试")
     cfg = TaskCreateRequest(
-        name=acc.name + (" · 登录" if purpose == "login" else " · 验证"),
+        name=acc.name[:250] + (" · 登录" if purpose == "login" else " · 验证"),
         platform=acc.platform,
         targets=["账号验证"],
         login_type=acc.login_type,

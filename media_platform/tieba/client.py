@@ -35,6 +35,7 @@ from base.base_crawler import AbstractApiClient
 from model.m_baidu_tieba import TiebaComment, TiebaCreator, TiebaNote
 from proxy.proxy_ip_pool import ProxyIpPool
 from tools import utils
+from tools.request_guard import RequestGuard, guarded_navigation
 
 from .field import SearchNoteType, SearchSortType
 from .help import TieBaExtractor
@@ -80,7 +81,7 @@ class BaiduTieBaClient(AbstractApiClient):
         if not self.playwright_page:
             raise Exception("playwright_page is required for tieba PC API requests")
         if not self.playwright_page.url.startswith(self._host):
-            await self.playwright_page.goto(self._host, wait_until="domcontentloaded")
+            await guarded_navigation(self.playwright_page, self._host, "tieba", wait_until="domcontentloaded")
 
     async def _fetch_json_by_browser(
         self,
@@ -89,6 +90,7 @@ class BaiduTieBaClient(AbstractApiClient):
         params: Optional[Dict[str, Any]] = None,
         data: Optional[Dict[str, Any]] = None,
         use_sign: bool = False,
+        operation: str = "business",
     ) -> Dict:
         """
         Fetch current Tieba PC JSON APIs from the browser context.
@@ -97,6 +99,8 @@ class BaiduTieBaClient(AbstractApiClient):
         """
         await managed.boundary()
         await self._ensure_tieba_origin()
+        guard = RequestGuard()
+        await guard.before_request("tieba", operation)
         params = {k: v for k, v in (params or {}).items() if v is not None}
         data = {k: v for k, v in (data or {}).items() if v is not None}
         if use_sign:
@@ -127,6 +131,7 @@ class BaiduTieBaClient(AbstractApiClient):
             }""",
             {"url": url, "method": method.upper(), "body": body},
         )
+        await guard.received()
         raw_body = base64.b64decode(response["body_base64"]) if "body_base64" in response else response["text"].encode("utf-8")
         await raw_archive.capture("tieba", method, response.get("url", url), raw_body,
                                   status=response["status"], headers=response.get("headers", []), source_kind="browser_fetch")
@@ -160,10 +165,11 @@ class BaiduTieBaClient(AbstractApiClient):
             raise Exception(f"Can not get Tieba tbs from pc sync API: {sync_data}")
         return self._pc_tbs
 
-    async def _get_pc_page_data(self, note_id: str, page: int = 1) -> Dict:
+    async def _get_pc_page_data(self, note_id: str, page: int = 1, *, operation="detail") -> Dict:
         tbs = await self._get_pc_tbs()
         return await self._fetch_json_by_browser(
             "/c/f/pb/page_pc",
+            operation=operation,
             method="POST",
             data={
                 "pn": page,
@@ -266,7 +272,8 @@ class BaiduTieBaClient(AbstractApiClient):
 
         actual_proxy = proxy if proxy else self.default_ip_proxy
 
-        # Execute synchronous requests in thread pool
+        guard = RequestGuard()
+        await guard.before_request("tieba")
         response = await asyncio.to_thread(
             self._sync_request,
             method,
@@ -275,6 +282,7 @@ class BaiduTieBaClient(AbstractApiClient):
             **kwargs
         )
 
+        await guard.received()
         await raw_archive.capture_http("tieba", method, url, response)
         if managed.active() and response.status_code in (401,403,429):
             raise managed.BoundaryExit("awaiting_login")
@@ -506,7 +514,7 @@ class BaiduTieBaClient(AbstractApiClient):
             )
 
             try:
-                api_data = await self._get_pc_page_data(note_id=note_detail.note_id, page=current_page)
+                api_data = await self._get_pc_page_data(note_id=note_detail.note_id, page=current_page, operation="comments")
                 comments = self._page_extractor.extract_tieba_note_parent_comments_from_api(
                     api_data, note_detail=note_detail
                 )
@@ -589,6 +597,7 @@ class BaiduTieBaClient(AbstractApiClient):
 
                 try:
                     # Use Playwright to access sub-comment page
+                    await RequestGuard().before_request("tieba", "sub_comments")
                     await self.playwright_page.goto(sub_comment_url, wait_until="domcontentloaded")
 
                     # Wait for page loading, using delay setting from config file
@@ -768,6 +777,7 @@ class BaiduTieBaClient(AbstractApiClient):
 
         try:
             # Use Playwright to access creator post list page
+            await RequestGuard().before_request("tieba", "creator")
             await self.playwright_page.goto(creator_url, wait_until="domcontentloaded")
 
             # Wait for page loading, using delay setting from config file

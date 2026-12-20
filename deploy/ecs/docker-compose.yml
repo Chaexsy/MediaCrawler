@@ -32,6 +32,8 @@ services:
       - ${MEDIACRAWLER_STATE_DIR}/mysql.env
       - ${MEDIACRAWLER_STATE_DIR}/sessions.env
       - ${MEDIACRAWLER_STATE_DIR}/media-read.env
+      - path: ${MEDIACRAWLER_STATE_DIR}/governance-ops.env
+        required: false
     build:
       context: ../..
       dockerfile: deploy/ecs/Dockerfile
@@ -52,14 +54,29 @@ services:
       retries: 3
   scheduler:
     <<: *runtime
+    env_file:
+      - ${MEDIACRAWLER_STATE_DIR}/mysql.env
+      - ${MEDIACRAWLER_STATE_DIR}/sessions.env
+      - path: ${MEDIACRAWLER_STATE_DIR}/governance-model.env
+        required: false
     environment:
       <<: *environment
       MEDIACRAWLER_TASK_ROLE: scheduler
+      BIRD_MODEL_REQUIRED: "true"
     command: ["python", "-m", "api.scheduler"]
     volumes:
       - qr:/run/mediacrawler
       - ${MEDIACRAWLER_STATE_DIR}/data:/app/data
     mem_limit: 512m
+    healthcheck: *heartbeat
+  governance-watch:
+    <<: *runtime
+    env_file:
+      - ${MEDIACRAWLER_STATE_DIR}/mysql.env
+      - path: ${MEDIACRAWLER_STATE_DIR}/verification.env
+        required: false
+    command: ["python", "-m", "api.governance_watch"]
+    mem_limit: 384m
     healthcheck: *heartbeat
   worker:
     <<: *runtime

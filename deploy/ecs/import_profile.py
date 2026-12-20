@@ -40,7 +40,8 @@ async def main():
             m.CrawlerAccount(
                 account_id=aid,
                 platform="xhs",
-                name="旧版控制台",
+                name=await repo.account_alias(db, "xhs"),
+                legacy_default=True,
                 login_type="qrcode",
                 profile_path=str(destination),
             )

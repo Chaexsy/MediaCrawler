@@ -116,6 +116,8 @@ export const envApi = {
 }
 
 export default api
+export type ScheduleMode = 'manual' | 'interval' | 'daily'
+
 export interface TaskRecord {
   risk_blocked: boolean
   risk_events: { event_id: string; state: string; reason: string; account_id: string }[]
@@ -133,9 +135,12 @@ export interface TaskRecord {
     enable_media: boolean
     headless: boolean
     request_interval: number
+    exclude_irrelevant?: boolean
+    enable_metadata?: boolean
     start_page: number
   }
   purpose: string
+  effective_request_interval?: number | null
   retry_count: number
   shards: {
     shard_id: string
@@ -193,6 +198,19 @@ export interface TaskRecord {
   current_page: number
   checkpoint_version: number
   schedule_interval_minutes: number | null
+  schedule_mode: ScheduleMode
+  schedule_times: string[]
+  min_interval_minutes: number | null
+  schedule_enabled: boolean
+  earliest_run_at: string | null
+  schedule_planned_at: string | null
+  last_round_end: string | null
+  pending_keywords: {
+    targets: string[]
+    filters: Record<string, unknown>
+    rotation_pairs: string[][]
+    queries: string[]
+  } | null
   next_run_at: string | null
   run_number: number
   request_budget: number | null
@@ -212,6 +230,10 @@ export interface TaskRecord {
 }
 
 export interface TaskCreatePayload {
+  schedule_mode?: ScheduleMode
+  schedule_times?: string[]
+  min_interval_minutes?: number | null
+  rotation_groups?: number[][]
   request_budget?: number | null
   authorization_until?: string | null
   schedule_interval_minutes?: number | null
@@ -234,6 +256,8 @@ export interface TaskCreatePayload {
   enable_media: boolean
   start_page: number
   request_interval: number
+  exclude_irrelevant?: boolean
+  enable_metadata?: boolean
   headless: boolean
   save_option: string
   recovery_policy: string
@@ -255,6 +279,9 @@ export interface Capability {
 }
 
 export interface AccountRecord {
+  metadata_misses?: number
+  metadata_paused?: boolean
+  metadata_shared?: boolean
   nickname: string | null
   remark: string | null
   operations: string[]
@@ -348,6 +375,7 @@ export const accountApi = {
   login: (accountId: string) => api.post<TaskRecord>(`/accounts/${accountId}/login`),
   health: (accountId: string) => api.post<TaskRecord>(`/accounts/${accountId}/health`),
   logout: (id: string) => api.post(`/accounts/${id}/logout`),
+  metadataReset: (id: string) => api.post(`/accounts/${id}/metadata-reset`),
   delete: (id: string) => api.delete(`/accounts/${id}`),
   trash: () => api.get<AccountRecord[]>('/accounts', { params: { status: 'deleted' } }),
   restore: (id: string) => api.post(`/accounts/${id}/restore`),

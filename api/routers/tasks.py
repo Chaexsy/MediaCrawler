@@ -1,9 +1,11 @@
 """Persistent task management, account sessions, proxy inventory and database results."""
 
+import asyncio
 import hmac
+import json
 import os
 from typing import Literal, Optional
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ConfigDict
 from fastapi.responses import FileResponse, StreamingResponse, Response
 from sqlalchemy import select, func
@@ -15,6 +17,9 @@ from api.schemas.tasks import (
     AssignAccountRequest,
     TaskCreateRequest,
     TaskUpdateRequest,
+    TaskPolicyPatch,
+    KeywordPreview,
+    ScheduleAction,
     TaskResponse,
     TaskListResponse,
     ProxyPoolCreateRequest,
@@ -80,6 +85,19 @@ async def create_task(request: TaskCreateRequest):
     return await checked(service.create(request))
 
 
+@router.post('/keyword-preview')
+async def keyword_preview(request: KeywordPreview):
+    try:
+        return request.preview()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/{task_id}/schedule', response_model=TaskResponse)
+async def schedule(task_id: str, request: ScheduleAction):
+    return await checked(repo.set_schedule(task_id, request))
+
+
 @router.get("/summary")
 async def task_summary(purpose: Optional[Purpose] = None):
     await repo.ensure_schema()
@@ -107,7 +125,9 @@ async def task_summary(purpose: Optional[Purpose] = None):
 
 
 @router.patch("/{task_id}", response_model=TaskResponse)
-async def update_task(task_id: str, request: TaskUpdateRequest):
+async def update_task(task_id: str, request: TaskUpdateRequest | TaskPolicyPatch):
+    if isinstance(request, TaskPolicyPatch):
+        return await checked(repo.update_policy(task_id, request))
     return await checked(service.update(task_id, request))
 
 
@@ -205,6 +225,7 @@ class GovernanceReviewDecision(BaseModel):
     kind: ResultKind
     record_id: int = Field(gt=0)
     category: Category
+    resolved: bool = False
     reward: Reward | None = None
     updated_at: int | None = None
     source_ts: int | None = None
@@ -237,6 +258,42 @@ async def governance_review_queue(
     return await bird_governance.review_queue(repo, platform, kind, error_code, limit, offset)
 
 
+@capabilities_router.get("/internal/governance/review-media/{platform}/{kind}/{record_id}/{slot}",
+                         dependencies=[Depends(governance_access)], include_in_schema=False)
+async def governance_review_media(platform: ResultPlatform, kind: ResultKind, record_id: int, slot: str):
+    table = bird_governance.TABLES.get((platform, kind))
+    if not table or not (slot == "cover" or slot.startswith("image-")):
+        raise HTTPException(404, "媒体不存在")
+    async with repo.sessions() as db:
+        row = await db.get(table, record_id)
+        if not row:
+            raise HTTPException(404, "记录不存在")
+        if slot == "cover":
+            key = getattr(row, "video_preview_key", None)
+        else:
+            try:
+                index = int(slot.removeprefix("image-"))
+            except ValueError:
+                raise HTTPException(404, "媒体不存在") from None
+            try:
+                keys = json.loads(getattr(row, "image_object_keys", None) or "[]")
+            except (TypeError, ValueError):
+                keys = []
+            key = keys[index] if isinstance(keys, list) and 0 <= index < len(keys) else None
+    if not key:
+        raise HTTPException(404, "媒体不存在")
+    try:
+        from api.services.media_store import read_image
+        data, mime = await asyncio.to_thread(read_image, platform, key)
+    except Exception as exc:
+        from api.services.media_store import STORAGE_ERRORS
+        if isinstance(exc, STORAGE_ERRORS):
+            raise HTTPException(404, "媒体暂不可用") from None
+        raise
+    return Response(data, media_type=mime,
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @capabilities_router.post("/internal/governance/review", dependencies=[Depends(governance_access)], include_in_schema=False)
 async def governance_review(request: GovernanceReviewRequest):
     return await bird_governance.review_batch(
@@ -259,8 +316,9 @@ async def review_category(platform: ResultPlatform, kind: ResultKind, result_id:
 
 
 def bird_filters(bird_category: Optional[Category] = None, bird_reward: Optional[Reward] = None, bird_review: Optional[bool] = None,
-                 priority_first: bool = False):
-    return dict(bird_category=bird_category, bird_reward=bird_reward, bird_review=bird_review, priority_first=priority_first)
+                 priority_first: bool = False, source: Literal['glimmer', 'workbuddy', 'both'] | None = None):
+    return dict(bird_category=bird_category, bird_reward=bird_reward, bird_review=bird_review,
+                priority_first=priority_first, source=source)
 
 
 async def query_results(platform, kind, tid, keyword, account_id, limit, offset, fmt=None, province=None, city=None,
@@ -382,6 +440,33 @@ async def record_images(platform: ResultPlatform, record_id: int, kind: Kind = "
     from api.services.result_images import images
 
     return await checked(images(repo, platform, record_id, kind))
+
+
+@capabilities_router.get('/data/records/{platform}/{record_id}/sources')
+async def record_sources(platform: LeadPlatform, record_id: int):
+    from database.workbuddy import details
+    model, _, key = task_results.RESULT_TABLES[platform]
+    async with repo.sessions() as db:
+        row = await db.get(model, record_id)
+        if not row or row.withdrawn:
+            raise HTTPException(404, '原帖不可用')
+        return await details(db, platform, getattr(row, key))
+
+
+@capabilities_router.get('/data/records/{platform}/{record_id}/video')
+async def record_video(platform: LeadPlatform, record_id: int, request: Request, download: bool = False):
+    import asyncio
+    from api.services.workbuddy_media import video_response
+    from api.services.media_store import STORAGE_ERRORS
+    async with repo.sessions() as db:
+        row = await db.get(task_results.RESULT_TABLES[platform][0], record_id)
+        if not row or row.withdrawn:
+            raise HTTPException(404, '原帖不可用')
+        key = row.video_object_key
+    try:
+        return await asyncio.to_thread(video_response, request, platform, key, download)
+    except STORAGE_ERRORS:
+        raise HTTPException(503, '视频存储暂时不可用') from None
 
 
 @capabilities_router.get("/data/records/{platform}/{record_id}/images/{index}")
@@ -554,6 +639,11 @@ async def purge_account(account_id: str):
 @accounts_router.get("/{account_id}/qrcode")
 async def account_qr(account_id: str):
     return await serve_qr(account_id=account_id)
+
+
+@accounts_router.post('/{account_id}/metadata-reset', response_model=AccountResponse)
+async def reset_metadata(account_id: str):
+    return await checked(account_lifecycle.reset_metadata(repo, account_id))
 
 
 @accounts_router.get("/{account_id}/risk-events")

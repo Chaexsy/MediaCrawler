@@ -84,6 +84,10 @@ async def record(repo, account_id, state, reason, *, task_id=None, shard_id=None
                     enqueue(db, task, trigger, state, operation=operation, until=event.restriction_until,
                             http_status=(evidence or {}).get("http_status"))
             if event.event_id not in events:
+                if task.task_id == task_id and trigger:
+                    from .collection_diagnostics import record_incident
+                    await record_incident(db, task, 'verification' if state == 'verification' else 'error',
+                                          event.event_id, reason)
                 task.risk_event_ids_json = json.dumps([*events, event.event_id])
                 report(db, task, message, "account_risk", "warning", details={
                     "risk_event_id": event.event_id, "account_id": account_id, "state": state})
@@ -91,8 +95,8 @@ async def record(repo, account_id, state, reason, *, task_id=None, shard_id=None
             task.error_code = state
             if retain_session and task.task_id == task_id and json.loads(task.risk_event_ids_json) == [event.event_id]:
                 continue
-            scheduled = task.status == "completed" and task.next_run_at is not None
-            task.next_run_at = None
+            scheduled = task.status in ('draft', 'completed') and task.next_run_at is not None
+            task.next_run_at = task.schedule_planned_at = None
             if scheduled or task.status in ("queued", "running", "awaiting_login", "pausing"):
                 task.control_requested = "pause"
                 for shard in await repo.shards(db, task.task_id):

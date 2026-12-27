@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from playwright.async_api import Error as PlaywrightError
@@ -19,6 +20,8 @@ from database import task_models as m
 from database.raw_archive import RawArchiveError
 from database.raw_archive import collection_context
 from tools.platform_errors import PlatformTransportError, browser_transport_message
+from douyin_pc.protocol import PCError
+from api.services.douyin_pc import managed as use_pc
 
 
 async def main():
@@ -39,9 +42,15 @@ async def main():
             task.crawler_type,
             shard.target,
         )
-        config.LOGIN_TYPE, config.COOKIES = account.login_type, decrypt_secret(account.encrypted_cookies)
-        config.USER_DATA_DIR = str(Path(account.profile_path).parent.parent / "%s" / account.account_id)
-        Path(account.profile_path).mkdir(parents=True, exist_ok=True, mode=0o700)
+        local_pc = use_pc(task.platform)
+        if local_pc:
+            if task.proxy_pool_id or account.login_type != 'qrcode':
+                raise PCError('conflict')
+            config.LOGIN_TYPE, config.COOKIES = 'qrcode', ''
+        else:
+            config.LOGIN_TYPE, config.COOKIES = account.login_type, decrypt_secret(account.encrypted_cookies)
+            config.USER_DATA_DIR = str(Path(account.profile_path).parent.parent / "%s" / account.account_id)
+            Path(account.profile_path).mkdir(parents=True, exist_ok=True, mode=0o700)
         config.SAVE_LOGIN_STATE = True
         config.ENABLE_IP_PROXY = False
         config.SAVE_DATA_OPTION = (
@@ -63,8 +72,12 @@ async def main():
         config.CRAWLER_MAX_SLEEP_SEC = settings["request_interval"]
         if task.platform in ("xhs", "dy", "wb"):
             config.MAX_CONCURRENCY_NUM = 1
+            # The durable guard paces every managed request from the previous start.
+            # Do not add another per-page/per-comment sleep after the response.
+            config.CRAWLER_MAX_SLEEP_SEC = 0
         config.ENABLE_CDP_MODE = False
         config.START_PAGE = shard.current_page
+        config.ROTATION_FIRST_PAGE_ONLY = any(shard.target in pair for pair in settings.get('rotation_pairs', []))
         config.SORT_TYPE = filters.get("sort", "general") if task.platform == "xhs" else config.SORT_TYPE
         config.XHS_NOTE_TYPE = filters.get("content_type", 0)
         if task.platform == "xhs":
@@ -73,7 +86,7 @@ async def main():
             config.XHS_SEARCH_TIME = native_time_filter(filters, task.started_at)
             config.XHS_TIME_BOUNDS = time_bounds(filters, task.started_at)
             config.XHS_SEARCH_START_PAGE = settings["start_page"]
-            config.XHS_FIRST_PAGE_ONLY = any(shard.target in pair for pair in settings.get("rotation_pairs", []))
+            config.XHS_FIRST_PAGE_ONLY = config.ROTATION_FIRST_PAGE_ONLY
         config.DY_SORT, config.DY_CHANNEL = (
             filters.get("sort", 0),
             filters.get("search_channel", "aweme_general"),
@@ -128,10 +141,14 @@ async def main():
         or (await ctx.progress("reauth")).get("requested", False)
     )
     crawler = CrawlerFactory.create_crawler(config.PLATFORM)
-    with locked_profile(account.profile_path):
+    with nullcontext() if local_pc else locked_profile(account.profile_path):
         try:
             if not (await ctx.progress("target")).get("done"):
-                await crawler.start()
+                if local_pc:
+                    from .douyin_bridge import run_shard
+                    await run_shard(crawler, task, shard, account)
+                else:
+                    await crawler.start()
             if task.purpose == "crawl":
                 await ctx.checkpoint("target", done=True)
             if (
@@ -189,6 +206,8 @@ def run():
                 "media_fetch": 47}.get(exc.outcome, 1)
     except ProfileBusy:
         return 24
+    except PCError as exc:
+        return {'proxy': 50, 'browser': 51}.get(exc.code, 49)
     except SystemExit:
         # Several legacy login routines exit(0) on QR timeout.
         return 21

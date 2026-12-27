@@ -32,7 +32,7 @@ from playwright.async_api import (
 )
 
 import config
-from database import task_mapping as managed, lead_state
+from database import task_mapping as managed, lead_state, content_intake
 from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader, MediaType
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
@@ -103,23 +103,20 @@ class DouYinCrawler(AbstractCrawler):
                     raise managed.BoundaryExit('awaiting_login')
             if await confirm_login("dy", self.dy_client, self.context_page):
                 return
-            await managed.pending_images(self._get_media_downloader)
+            await self.collect()
 
-            crawler_type_var.set(config.CRAWLER_TYPE)
-            if config.CRAWLER_TYPE == "search":
-                # Search for notes and retrieve their comment information.
-                await self.search()
-            elif config.CRAWLER_TYPE == "detail":
-                # Get the information and comments of the specified post
-                await self.get_specified_awemes()
-            elif config.CRAWLER_TYPE == "creator":
-                # Get the information and comments of the specified creator
-                await self.get_creators_and_videos()
-
-            if managed.active() and config.CRAWLER_TYPE in ("search", "creator"):
-                await managed.refresh_existing("dy", self.dy_client.get_video_by_id, douyin_store.update_douyin_aweme)
-
-            utils.logger.info("[DouYinCrawler.start] Douyin Crawler finished ...")
+    async def collect(self):
+        await managed.pending_images(self._get_media_downloader)
+        crawler_type_var.set(config.CRAWLER_TYPE)
+        if config.CRAWLER_TYPE == "search":
+            await self.search()
+        elif config.CRAWLER_TYPE == "detail":
+            await self.get_specified_awemes()
+        elif config.CRAWLER_TYPE == "creator":
+            await self.get_creators_and_videos()
+        if managed.active() and config.CRAWLER_TYPE in ("search", "creator"):
+            await managed.refresh_existing("dy", self.dy_client.get_video_by_id, douyin_store.update_douyin_aweme)
+        utils.logger.info("[DouYinCrawler.start] Douyin Crawler finished ...")
 
     async def search(self) -> None:
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
@@ -179,13 +176,24 @@ class DouYinCrawler(AbstractCrawler):
                     page_items.append(aweme_info)
                 page_aweme_list = [item["aweme_id"] for item in page_items]
                 more = posts_res.get("has_more") not in (0, "0", False)
+                if managed.active() and getattr(config, 'ROTATION_FIRST_PAGE_ONLY', False):
+                    more = False
                 next_cursor = posts_res.get("cursor")
                 if more and next_cursor in (None, "") and managed.active():
                     raise managed.BoundaryExit("pagination_stalled")
                 offset = int(next_cursor) if next_cursor not in (None, "") else offset + dy_limit_count
                 progress.check(page_aweme_list, cursor=offset, more=more)
                 aweme_list.extend(page_aweme_list)
+                observation = lead_state.latest.get()
                 for aweme_info in page_items:
+                    if managed.active():
+                        aweme_info['_observation'] = observation
+                    if (not aweme_info.get('desc') and not lead_state.explicit_withdrawal(aweme_info)
+                            and await content_intake.may_fetch_description()):
+                        identity = str(aweme_info['aweme_id'])
+                        if await content_intake.skip_detail('dy', identity, aweme_info):
+                            continue
+                        aweme_info = await self.get_aweme_detail(identity, asyncio.Semaphore(1))
                     await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
                     await self.download_media(aweme_item=aweme_info)
                 
@@ -230,6 +238,7 @@ class DouYinCrawler(AbstractCrawler):
                 continue
 
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+        aweme_id_list = [key for key in aweme_id_list if not await content_intake.skip_detail('dy', key)]
         task_list = [self.get_aweme_detail(aweme_id=aweme_id, semaphore=semaphore) for aweme_id in aweme_id_list]
         aweme_details = await asyncio.gather(*task_list)
         for aweme_detail in aweme_details:
@@ -273,6 +282,8 @@ class DouYinCrawler(AbstractCrawler):
         task_list: List[Task] = []
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         for aweme_id in aweme_list:
+            if await content_intake.skip_detail('dy', aweme_id, count=False):
+                continue
             task = asyncio.create_task(self.get_comments(aweme_id, semaphore), name=aweme_id)
             task_list.append(task)
         try:
@@ -344,13 +355,15 @@ class DouYinCrawler(AbstractCrawler):
             withdrawn = {str(item.get("aweme_id")) for item in video_list if lead_state.explicit_withdrawal(item)}
             observation = lead_state.latest.get()
             history = await managed.detail_history(ids)
+            cards = {str(item['aweme_id']): item for item in video_list if item.get('aweme_id')}
             for identity in ids:
                 if identity in withdrawn:
                     await managed.save("dy", {"aweme_id": identity, "withdrawn": True, "_observation": observation})
                     continue
                 if await managed.full("content"):
                     continue
-                if await managed.skip_detail("dy", history, identity):
+                card = cards[identity]
+                if await content_intake.skip_detail('dy', identity, card) or await managed.skip_detail("dy", history, identity):
                     continue
                 detail = await self.get_aweme_detail(identity, semaphore)
                 await douyin_store.update_douyin_aweme(aweme_item=detail)

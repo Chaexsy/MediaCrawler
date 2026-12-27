@@ -30,13 +30,14 @@ import api, {
 import { Accounts, Pools } from './Resources'
 import { AccountSession } from './AccountSession'
 import { TaskForm, errorText, modeLabels, publishWindows } from './TaskForm'
-import { keywordExpression, type KeywordGroup } from './KeywordGroups'
+import { ScheduleControl, nextRun, scheduleLabel } from './RunSchedule'
 import { Modal } from './Modal'
 import { DeleteTask, canDelete } from './DeleteTask'
 import { Workers } from './Workers'
 import { BrowserVerification } from './BrowserVerification'
 import { liveVerificationPhases, verificationLabels } from './verificationState'
 import { LoginQR } from './LoginQR'
+import { DouyinPC, pcLabels, useDouyinPC } from './DouyinPC'
 import { SwitchAccount, SwitchDialog } from './SwitchAccount'
 import { Diagnostics, TaskUsage } from './SourceControl'
 import './tasks.css'
@@ -105,6 +106,7 @@ const navigation = [
     icon: Waypoints,
     subtitle: '维护代理端点，查看连接健康状态。',
   },
+  { name: 'Worker 管理', icon: Server, subtitle: '管理 ECS 接单、本地抖音采集和 Workbuddy 线索导入。' },
 ]
 interface Log {
   id: number
@@ -112,6 +114,31 @@ interface Log {
   created_at: string
   message: string
 }
+function KeywordChanges({ task }: { task: TaskRecord }) {
+  const pending = task.pending_keywords
+  const active = task.shards.map(s => s.target)
+  const added = new Set(pending?.queries.filter(q => !active.includes(q)))
+  const removed = new Set(active.filter(q => !pending?.queries.includes(q)))
+  const modified: string[] = []
+  pending?.queries.forEach((q, i) => {
+    if (!added.has(q) || !removed.has(active[i])) return
+    modified.push(`${active[i]} → ${q}`)
+    added.delete(q)
+    removed.delete(active[i])
+  })
+  return <details className="config-summary">
+    <summary>本轮配置 · {active.length} 个搜索短语{pending && `　下一轮待生效配置 · ${pending.queries.length} 个短语`}</summary>
+    <p>{active.join('、')}</p>
+    {pending && <>
+      <strong>下一轮待生效配置</strong>
+      {!!modified.length && <p>同位置修改　{modified.join('、')}</p>}
+      <p>新增　{[...added].join('、') || '—'}</p><p>移除　{[...removed].join('、') || '—'}</p>
+      <p>轮换　{pending.rotation_pairs.map(pair => pair.join('、')).join(' / ') || '无'}</p>
+      <p>全部短语　{pending.queries.join('、')}</p>
+    </>}
+  </details>
+}
+
 function Detail({
   id,
   accounts,
@@ -238,6 +265,7 @@ function Detail({
     : null
   return (
     <div className="task-detail">
+      {t.platform === 'dy' && <DouyinPC />}
       {session && <AccountSession {...session} onClose={() => setSession(undefined)} />}
       {browserShard && (
         <BrowserVerification task={t} shard={browserShard} preparing={verification.isPending}
@@ -313,6 +341,8 @@ function Detail({
       {t.risk_blocked && <p className="notice" role="alert">账号风险待处理 · {t.risk_events.map(event => event.reason).join(' · ')}</p>}
       {!t.risk_blocked && t.source_block && <p className="notice" role="alert">{t.source_block}</p>}
       {['xhs', 'dy', 'wb'].includes(t.platform) && <TaskUsage task={t} />}
+      {t.crawler_type === 'search' && <KeywordChanges task={t} />}
+      <ScheduleControl task={t} />
       <div className="task-actions">
         <SwitchAccount task={t} onOpen={onSwitch} />
         {t.purpose === 'crawl' && (
@@ -342,12 +372,13 @@ function Detail({
               className={['start', 'resume'].includes(a) ? 'primary' : ''}
               key={a}
               disabled={change.isPending || (t.risk_blocked && a === 'reset') ||
+                (['start', 'run'].includes(a) && !!t.earliest_run_at && Date.parse(t.earliest_run_at) > Date.now()) ||
                 (!!(t.source_block || t.risk_blocked) && ['start', 'resume', 'retry', 'run'].includes(a))}
               onClick={() =>
                 a === 'reset' ? setReset(true) : change.mutate(a as Action)
               }
             >
-              {label}
+              {t.schedule_mode !== 'manual' && (a === 'start' || (a === 'run' && t.status === 'completed')) ? '立即运行' : label}
             </button>
           ))}
         {t.purpose === 'crawl' && (
@@ -375,26 +406,7 @@ function Detail({
       <details className="config-summary">
         <summary>任务配置</summary>
         <dl>
-          <div>
-            <dt>目标</dt>
-            <dd>{t.targets.join('、')}</dd>
-          </div>
-          <div>
-            <dt>搜索关键词组合</dt>
-            <dd>
-              {t.filters.keyword_groups
-                ? keywordExpression(
-                    t.filters.keyword_groups as KeywordGroup[],
-                    String(t.filters.keyword_operator || 'any'),
-                  )
-                : t.filters.keyword_operator === 'all'
-                  ? 'AND · 合并关键词搜索'
-                  : t.filters.keyword_operator === 'any'
-                    ? 'OR · 分别搜索各关键词'
-                    : '平台相关性'}
-              <small>关键词组合用于平台搜索，平台决定匹配与返回范围。</small>
-            </dd>
-          </div>
+          {t.crawler_type !== 'search' && <div><dt>目标</dt><dd>{t.targets.join('、')}</dd></div>}
           <div>
             <dt>发布时间</dt>
             <dd>
@@ -419,25 +431,15 @@ function Detail({
               {!!t.filters.published_within && <small>每轮按实际启动时间更新范围</small>}
             </dd>
           </div>
-          <div>
-            <dt>运行计划</dt>
-            <dd>
-              {t.schedule_interval_minutes ? `每 ${t.schedule_interval_minutes} 分钟` : '手动运行'}
-              {!!t.schedule_interval_minutes && <small>
-                {t.next_run_at
-                  ? ['failed', 'awaiting_login', 'interrupted'].includes(t.status)
-                    ? '等待处理当前任务后继续定时运行'
-                    : `下轮计划 ${new Date(t.next_run_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}，当前轮完成后执行`
-                  : '定时运行待启动'}
-              </small>}
-            </dd>
-          </div>
+          <div><dt>运行计划</dt><dd>{scheduleLabel(t)}</dd></div>
           {['xhs', 'dy', 'wb'].includes(t.platform) && <div>
             <dt>本轮业务请求</dt>
             <dd>{t.started_at ? t.statistics_complete ? `${t.requests_used} 次` : '未完整统计' : '待启动'} · 上限 {t.request_budget ?? '不限'}
-              <small>最小间隔 {Math.max(5, t.storage.request_interval)} 秒</small>
+              <small>最小请求间隔 {t.effective_request_interval ?? t.storage.request_interval} 秒</small>
+              <small>无关过滤{t.storage.exclude_irrelevant ? '开启 · 有效期 7 天' : '关闭'}
+                {t.platform === 'xhs' && ` · 地点补查${t.storage.enable_metadata ? '开启' : '关闭'}`}</small>
               {t.storage.enable_comments && <small>每帖每轮评论上限 {t.storage.comment_per_post ?? '沿用任务上限'}</small>}
-              {t.platform === 'xhs' && <small>详情去重与地点补查 · {t.storage.savings_mode === 'apply' ? '实际节省' : '先观察'}</small>}
+              {t.platform === 'xhs' && <small>详情去重复用 · {t.storage.savings_mode === 'apply' ? '开启' : '先观察'}</small>}
               {t.last_page_at && <small>最近成功分页 {new Date(t.last_page_at).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}</small>}
               {t.authorization_until && <small>授权截止 {new Date(t.authorization_until).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}（北京时间）</small>}
             </dd>
@@ -587,8 +589,8 @@ function Detail({
 }
 export function TaskDashboard() {
   const client = useQueryClient()
-  const [showWorkers, setShowWorkers] = useState(false)
-  const [tab, setTab] = useState(0),
+  const pc = useDouyinPC()
+  const [tab, setActiveTab] = useState(() => location.hash === '#accounts' ? 2 : location.hash === '#workers' ? 4 : 0),
     [creating, setCreating] = useState(false),
     [selected, setSelected] = useState(''),
     [offset, setOffset] = useState(0)
@@ -630,7 +632,7 @@ export function TaskDashboard() {
   const health = useQuery({
     queryKey: ['health'],
     queryFn: async () => (await api.get('/health')).data,
-    refetchInterval: 15000,
+    refetchInterval: 5000,
   })
   const accounts = useQuery({
     queryKey: ['accounts'],
@@ -651,6 +653,11 @@ export function TaskDashboard() {
     accountList = accounts.data || [],
     poolList = pools.data || [],
     platforms = caps.data || []
+  function setTab(index: number) {
+    const hash = index === 4 ? '#workers' : index === 2 ? '#accounts' : ''
+    history.replaceState(history.state, '', location.pathname + location.search + hash)
+    setActiveTab(index)
+  }
   function openTask(id: string) {
     setEditing(undefined)
     setTab(0)
@@ -664,7 +671,7 @@ export function TaskDashboard() {
     setSelected('')
     setTab(1)
   }
-  const error = caps.error || (tab === 2 ? accounts.error : tab === 3 ? pools.error :
+  const error = tab === 4 ? null : caps.error || (tab === 2 ? accounts.error : tab === 3 ? pools.error :
     tasks.error || accounts.error || pools.error || overview.error)
   return (
     <div className="admin-shell admin-ui">
@@ -726,15 +733,14 @@ export function TaskDashboard() {
               'connection ' +
               (health.isError || health.data?.workers === 0 ? 'offline' : '')
             }
-            aria-haspopup="dialog"
-            onClick={() => setShowWorkers(true)}
+            onClick={() => setTab(4)}
             title="查看 Worker 详情与操作"
           >
             <i />
             {health.isError
               ? '连接异常'
               : health.data
-                ? `${health.data.workers} 个 Worker 在线`
+                ? `ECS ${health.data.workers} 在线 · PC ${pc.isError ? '状态未知' : pc.data ? pcLabels[pc.data.state] : '连接中'}`
                 : '正在连接'}
             <ChevronRight size={14} />
           </button>
@@ -864,6 +870,7 @@ export function TaskDashboard() {
                         <th>已采集内容</th>
                         <th>已采集评论</th>
                         <th>数据量</th>
+                        <th>运行计划 / 下次运行</th>
                         <th>最近更新</th>
                         <th>操作</th>
                       </tr>
@@ -950,6 +957,7 @@ export function TaskDashboard() {
                               条
                             </small>
                           </td>
+                          <td className="schedule-cell">{scheduleLabel(t)}<small className="cell-secondary">{nextRun(t)}</small></td>
                           <td>
                             <small>
                               {new Date(t.updated_at).toLocaleDateString(
@@ -1048,17 +1056,9 @@ export function TaskDashboard() {
             <Accounts accounts={accountList} caps={platforms} />
           )}
           {tab === 3 && <Pools pools={poolList} />}
+          {tab === 4 && <Workers openTask={openTask} />}
         </main>
       </div>
-      {showWorkers && (
-        <Workers
-          onClose={() => setShowWorkers(false)}
-          openTask={(id) => {
-            setShowWorkers(false)
-            openTask(id)
-          }}
-        />
-      )}
       {(creating || editing) && (
         <Modal
           title={editing ? '编辑采集任务' : '新建采集任务'}

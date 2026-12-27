@@ -1,6 +1,6 @@
 import json
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -8,11 +8,43 @@ import pytest
 from sqlalchemy import select
 
 from api.main import app
-from api.services import bird_model, governance_monitor as monitor
-from api.services.bird_governance import govern, review_ambiguous
+from api.services import bird_model, governance_monitor as monitor, model_usage
+from api.services.bird_governance import govern, reconcile_existing, review_ambiguous, review_queue
 from database import bird_classification as birds, task_mapping
 from database.models import XhsNote, XhsNoteComment
 from tests.test_source_budgets import queue, start
+
+
+@pytest.mark.asyncio
+async def test_storage_alert_is_independent_and_deduplicated(queue, monkeypatch):
+    from types import SimpleNamespace
+    from api.services import media_store
+
+    monkeypatch.setenv('CRAWLER_MEDIA_MIN_FREE_GIB', '6')
+    monkeypatch.setenv('CRAWLER_SYSTEM_WARN_GIB', '8')
+    monkeypatch.setenv('CRAWLER_MEDIA_WARN_GIB', '12')
+    monkeypatch.setattr(monitor, 'send_dingtalk', AsyncMock())
+    system, media = 4, 380
+    monkeypatch.setattr(media_store, 'free_space_gib', lambda: media)
+    monkeypatch.setattr(media_store, 'shutil', SimpleNamespace(disk_usage=lambda path: SimpleNamespace(free=system * 2**30)))
+    await monitor.check_storage(queue)
+    media_store.check_space()
+    system = 5
+    await monitor.check_storage(queue)
+    assert monitor.send_dingtalk.await_count == 1
+    assert '系统盘' in monitor.send_dingtalk.await_args.args[2]
+    media = 10
+    await monitor.check_storage(queue)
+    assert monitor.send_dingtalk.await_count == 2
+    assert media_store.has_space() and not media_store.has_space(5 * 2**30)
+    media = 5
+    await monitor.check_storage(queue)
+    assert monitor.send_dingtalk.await_count == 3 and not media_store.has_space()
+    system, media = 12, 380
+    await monitor.check_storage(queue)
+    snapshot = await monitor.snapshot(queue)
+    assert snapshot['storage']['warnings'] == {}
+    assert snapshot['logs'][0]['message'] == '磁盘容量已恢复正常'
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -85,25 +117,76 @@ async def test_evidence_mismatch_is_logged_without_service_failure(queue):
 
 
 @pytest.mark.asyncio
+async def test_model_usage_beijing_midnight_and_missing_reports(queue, monkeypatch):
+    before = datetime(2026, 12, 25, 15, 59, 59)
+    after = before + timedelta(seconds=1)
+    monkeypatch.setattr(model_usage, 'utcnow', lambda: after + timedelta(days=1))
+    async with queue.write() as db:
+        await model_usage.record(db, [dict(requested_at=before, prompt_tokens=13, completion_tokens=2),
+                                      dict(requested_at=after, total_tokens=22), {}, dict(requested_at=after)])
+    async with queue.write() as db:
+        await model_usage.record(db, [dict(requested_at=before, prompt_tokens=3, completion_tokens=7)])
+    report = (await monitor.snapshot(queue))['usage']
+    first, second, third = report['by_day']
+    assert first == dict(date='2026-12-25', calls=2, prompt_tokens=16, completion_tokens=9,
+                         total_tokens=25, incomplete_calls=0)
+    assert second['calls'] == second['incomplete_calls'] == 2 and second['total_tokens'] == 22
+    assert third['date'] == '2026-12-27' and third['calls'] == third['total_tokens'] == 0
+    monkeypatch.setattr(model_usage, 'utcnow', lambda: after + timedelta(days=89))
+    rows = (await monitor.snapshot(queue))['usage']['by_day']
+    assert len(rows) == 90 and rows[0] == second
+
+
+@pytest.mark.asyncio
+async def test_governance_counts_usage_even_when_evidence_fails(queue, monkeypatch):
+    async with queue.write() as db:
+        db.add(XhsNote(note_id='ambiguous', title='小鸟', note_url='https://example.org/bird'))
+    await govern(queue)
+    monkeypatch.setattr(bird_model, 'configuration', lambda: 'fixture')
+    monkeypatch.setenv('BIRD_MODEL_KEY', 'fixture')
+    response = httpx.Response(200, json={
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 4, 'total_tokens': 14},
+        'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+            'category': birds.FOUND, 'evidence': '虚构', 'certain': True})}}],
+    })
+    monkeypatch.setattr(httpx.AsyncClient, 'post', AsyncMock(return_value=response))
+    assert (await review_ambiguous(queue))[0] == 0
+    report = await monitor.snapshot(queue)
+    assert report['counts']['technical'] == 1
+    day = report['usage']['by_day'][-1]
+    assert (day['calls'], day['total_tokens'], day['incomplete_calls']) == (1, 14, 0)
+    async with queue.write() as db:
+        db.add(XhsNote(note_id='legacy', title='早期记录', bird_method='规则', bird_review=True,
+                       bird_ai_status='待人工复核', bird_details='{}'))
+    items = await review_queue(queue, error_code='evidence_mismatch')
+    assert items['total'] == 1 and items['items'][0]['source_url'] == 'https://example.org/bird'
+    assert items['error_codes'] == ['evidence_mismatch', 'unknown']
+    assert (await monitor.snapshot(queue))['counts']['technical'] == (await review_queue(queue))['total'] == 2
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_model_failures_and_retry(queue, monkeypatch):
     async with queue.write() as db:
         db.add(XhsNote(note_id="unclear", title="小鸟"))
         db.add(XhsNote(note_id="empty", title=""))
     await govern(queue)
     monkeypatch.setattr(bird_model, "classify", AsyncMock(return_value=(None, "模型请求超时")))
+    monkeypatch.setattr(bird_model, 'representative_images', AsyncMock(return_value=[]))
     for _ in range(3):
         completed, errors = await review_ambiguous(queue)
         assert completed == 0 and errors[0]["message"] == "模型请求超时"
     assert await review_ambiguous(queue) == (0, [])
     assert (await monitor.snapshot(queue))["counts"]["failed"] == 1
+    bird_model.representative_images.assert_not_awaited()
     await monitor.control(queue, "retry", "ops")
     bird_model.classify.return_value = ((birds.UNKNOWN, "小鸟", False), None)
     assert await review_ambiguous(queue) == (1, [])
     assert not await govern(queue)
     assert await review_ambiguous(queue) == (0, [])
-    # A valid but uncertain model response is an automatic result and does not
-    # enter the technical-failure queue.
-    assert (await monitor.snapshot(queue))["counts"]["review"] == 1
+    bird_model.representative_images.assert_awaited_once()
+    assert (await review_queue(queue))['items'][0]['error_code'] == 'insufficient'
+    assert not await reconcile_existing(queue)
+    assert (await monitor.snapshot(queue))["counts"]["review"] == 2
 
 
 @pytest.mark.asyncio
@@ -126,7 +209,7 @@ async def test_technical_failure_queue_and_manual_review(queue, monkeypatch):
         assert item["error_code"] == "evidence_mismatch" and item["source_text"]
         saved = await client.post("/api/internal/governance/review", json={
             "operator": "ops", "items": [{"platform": item["platform"], "kind": item["kind"],
-            "record_id": item["record_id"], "category": birds.LOST, "reward": "有偿",
+            "record_id": item["record_id"], "category": birds.LOST, "reward": "有偿", "resolved": True,
             "updated_at": item["updated_at"], "source_ts": item["source_ts"]}],
         })
         assert saved.status_code == 200 and saved.json()["success"] == 1
@@ -136,6 +219,48 @@ async def test_technical_failure_queue_and_manual_review(queue, monkeypatch):
         assert row.bird_method == "人工复核" and not row.bird_review
         assert row.bird_category == birds.LOST and row.bird_reward == "有偿" and row.bird_ai_status is None
         assert "运营后台人工复核" in row.bird_details
+        assert row.lead_status == 'resolved' and '已解决' in row.bird_tags
+        assert json.loads(row.bird_details)['manual_review']['new']['resolved']
+
+
+@pytest.mark.parametrize('text', ['尽快找到失主', '希望找到主人了', '还没找到主人', '找到主人了接走',
+    '捡到归还给原主人有偿', '找到新主人了', '已归还吗？', '已找回，但又飞走了', '#找到主人了[话题]#'])
+def test_appeals_are_not_closed(text):
+    assert not birds.resolution_evidence(text)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_closed_and_preserve_event(queue):
+    async with queue.write() as db:
+        for key, text, category in [('1', '看到一只鹦鹉，终于找到了真正的主人', birds.UNKNOWN),
+                                    ('2', '捡到小鸟，主人已经接走了', birds.FOUND),
+                                    ('3', '玄凤鹦鹉已归还', birds.LOST)]:
+            row = XhsNote(note_id=key, desc=text, bird_category=category, bird_revision=birds.REVISION,
+                          bird_method='规则', bird_checked_ts=0, last_modify_ts=0,
+                          bird_reward='有偿' if category == birds.LOST else None)
+            db.add(row)
+    assert (await reconcile_existing(queue, batch=1))['已解决'] == 3
+    assert not await reconcile_existing(queue)
+    async with queue.sessions() as db:
+        rows = (await db.scalars(select(XhsNote).order_by(XhsNote.id))).all()
+        assert [row.bird_category for row in rows] == [birds.SEEN, birds.FOUND, birds.LOST]
+        assert all(row.lead_status == 'resolved' and not row.bird_review for row in rows)
+        assert rows[-1].bird_reward == '有偿'
+
+
+@pytest.mark.asyncio
+async def test_vision_only_for_ambiguous_text(queue, monkeypatch):
+    async with queue.write() as db:
+        db.add(XhsNote(note_id='photo', title='小鸟'))
+    await govern(queue)
+    monkeypatch.setattr(bird_model, 'representative_images', AsyncMock(return_value=['image']))
+    monkeypatch.setattr(bird_model, 'classify', AsyncMock(side_effect=[
+        ((birds.OTHER, '小鸟', False), None), ((birds.FOUND, '图中有捡拾告示', True), None)]))
+    assert await review_ambiguous(queue) == (1, [])
+    assert bird_model.classify.await_args.kwargs['images'] == ['image']
+    async with queue.sessions() as db:
+        row = await db.scalar(select(XhsNote))
+        assert not row.bird_review and row.bird_category == birds.FOUND
 
 
 @pytest.mark.asyncio
@@ -161,12 +286,14 @@ async def test_model_accepts_normalized_evidence(monkeypatch):
     monkeypatch.setenv("BIRD_MODEL_ID", "doubao-seed-test")
 
     def respond(request):
-        answer = {"category": birds.LOST, "evidence": "我家玄凤飞走了", "certain": True}
+        answer = {"category": birds.LOST, "evidence": "我家玄凤飞走了" * 8, "certain": True}
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(answer)}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        answer, error = await bird_model.classify(client, {"title": "我家玄凤飞走了！"}, "content")
-        assert answer and answer[0] == birds.LOST and error is None
+        answer, error = await bird_model.classify(client, {"title": "我家玄凤飞走了！" * 8}, "content")
+        assert answer and answer[0] == birds.LOST and len(answer[1]) == 40 and error is None
+        answer, error = await bird_model.classify(client, {"title": "我家玄凤飞走了！" * 7}, "content")
+        assert not answer and error['code'] == 'evidence_mismatch'
 
 
 @pytest.mark.parametrize("text, expected", [

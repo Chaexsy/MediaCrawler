@@ -17,7 +17,7 @@ OPEN_STATES = ("pending", "review", "verified")
 PRIVATE_FIELDS = {"observed_us", "observed_source", "observed_grant", "last_response_id", "reusable_detail", "text_sha256"}
 PROTECTED = PRIVATE_FIELDS | {
     "id", "add_ts", "last_modify_ts", "lead_status", "withdrawn", "content_version",
-    "image_object_keys", "video_preview_key", "video_preview_source", "media_status", "media_updated_at",
+    "image_object_keys", "video_object_key", "video_preview_key", "video_preview_source", "media_status", "media_updated_at",
 }
 BUSINESS_FIELDS = {
     "title", "desc", "content", "time", "create_time", "location", "app_location_label", "province", "city",
@@ -118,7 +118,8 @@ async def observe(db, task, shard, model, identity, item, row, *, allow_insert):
         received, response_id = int(item.get("_observed_us") or time.time_ns() // 1000), None
     withdrawn = explicit_withdrawal(item)
     if row is not None:
-        previous_us = row.observed_us or (row.last_modify_ts or 0) * 1000
+        imported_only = not row.observed_us and await db.get(m.ContentSource, (task.platform, identity, 'workbuddy'))
+        previous_us = 0 if imported_only else row.observed_us or (row.last_modify_ts or 0) * 1000
         if received <= previous_us or row.withdrawn:
             return None
         updated = int(item.get("last_update_time") or 0)
@@ -132,15 +133,17 @@ async def observe(db, task, shard, model, identity, item, row, *, allow_insert):
     values = {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v
               for k, v in item.items() if k in model.__table__.c and k not in PROTECTED and not k.startswith("bird_")}
     if not is_new:
-        if not item.get("_complete", True) and previous.get("content"):
-            values.pop("content", None)
+        if not item.get("_complete", True):
+            for field in ('content', 'title', 'desc'):
+                if previous.get(field):
+                    values.pop(field, None)
         values = {k: v for k, v in values.items() if v not in (None, "", "None")}
         if previous.get("source_keyword"):
             values.pop("source_keyword", None)
         if not values.get("last_update_time"):
             values.pop("last_update_time", None)
         if values.get("location") and values["location"] != previous.get("location"):
-            values["app_location_label"] = None
+            values.setdefault("app_location_label", None)
     values.update(note_region(values, previous))
     if is_new:
         row = model(add_ts=received // 1000, lead_status="pending", content_version=0, withdrawn=False, **values)
@@ -150,11 +153,19 @@ async def observe(db, task, shard, model, identity, item, row, *, allow_insert):
         row._observed_text_complete = item.get("_complete", True)
     if is_new:
         await db.flush()
-        if json.loads(task.storage_json).get("enable_media"):
-            from api.services.media_store import enqueue
-            enqueue(db, task, shard, source, row, item.get("_media_raw", item))
+    from database.workbuddy import online_observation
+    keywords = [item.get('source_keyword')]
+    if task.crawler_type == 'search':
+        keywords.append(shard.target)
+    first_online = await online_observation(db, task.platform, identity, row, previous, values, utcnow(), keywords)
+    if (is_new or first_online) and not withdrawn and json.loads(task.storage_json).get('enable_media'):
+        from api.services.media_store import enqueue
+        enqueue(db, task, shard, source, row, item.get('_media_raw', item))
     changed = {key for key in BUSINESS_FIELDS.intersection(values)
                if meaningful_change(key, previous.get(key), values[key])}
+    conflict = row.lead_status == 'review' and previous.get('lead_status') == 'pending'
+    if conflict:
+        changed.add('lead_status')
     if withdrawn:
         changed = {"withdrawn", "lead_status"}
         row.withdrawn = True
@@ -179,7 +190,7 @@ async def observe(db, task, shard, model, identity, item, row, *, allow_insert):
     if is_new or changed:
         reason = "平台明确撤回" if withdrawn else ("首次收录" if is_new else "原帖内容更新")
         if row.lead_status == "review" and "lead_status" in changed:
-            reason += "，原帖提到认领或归家，待核实"
+            reason += '，来源信息有差异，待核实' if conflict else '，原帖提到认领或归家，待核实'
         change(db, row, task.platform, identity, changed, reason, task_id=task.task_id, response_id=response_id)
     return row
 

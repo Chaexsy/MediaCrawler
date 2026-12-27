@@ -39,6 +39,7 @@ def extract_share_metadata(note_id: str, html: str, *, include_match=False) -> D
     """Read public location fields only from the matching share-page note."""
     if not html or "__INITIAL_STATE__" not in html:
         return {}
+    unmatched = False
     for script in Selector(text=html, type="html").xpath("//script/text()").getall():
         assignment = re.match(r"\s*window\.__INITIAL_STATE__\s*=\s*", script)
         if not assignment:
@@ -51,6 +52,10 @@ def extract_share_metadata(note_id: str, html: str, *, include_match=False) -> D
         try:
             state, _ = json.JSONDecoder().raw_decode(payload)
             note = state["noteData"]["data"]["noteData"]
+            if not isinstance(note, dict):
+                continue
+            if note.get('noteId'):
+                unmatched = True
             if note["noteId"] == note_id:
                 result = {"_matched_note": True} if include_match else {}
                 poi = note.get("poi") or {}
@@ -62,7 +67,7 @@ def extract_share_metadata(note_id: str, html: str, *, include_match=False) -> D
                 return result
         except (ValueError, KeyError, TypeError, RecursionError):
             continue
-    return {}
+    return {"_matched_note": False} if unmatched and include_match else {}
 
 
 class XiaoHongShuExtractor:

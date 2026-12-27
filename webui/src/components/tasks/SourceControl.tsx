@@ -24,6 +24,9 @@ interface Usage {
   new_place: number
   ip_only: number
   no_gain: number
+  unmatched: number
+  parse_errors: number
+  network_errors: number
 }
 interface Overview {
   day: string
@@ -99,6 +102,21 @@ function KeywordYield({ task }: { task: TaskRecord }) {
 }
 
 interface RunSummary {
+  intake?: {
+    partial: boolean
+    skipped_details: number | null
+    filtered: number | null
+    pending_review: number | null
+    ai_calls: number | null
+    prompt_tokens: number | null
+    completion_tokens: number | null
+    ai_cost_cny: number | null
+  }
+  candidates?: number | null
+  detail_requests?: number
+  metadata_without_place?: number
+  unrelated?: number | null
+  unrelated_images?: number | null
   run_number: number
   started_at: string | null
   finished_at: string | null
@@ -106,6 +124,20 @@ interface RunSummary {
   statistics_complete: boolean | null
   new_content_count: number | null
   requests_per_content: number | null
+  elapsed_seconds: number | null
+  keyword_count: number | null
+  search_count: number | null
+  verification_count: number | null
+  exception_count: number | null
+  new_comment_count: number | null
+  duplicate_count: number | null
+  next_run_at?: string | null
+}
+
+function elapsed(seconds: number | null) {
+  if (seconds == null) return '—'
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':')
 }
 
 export function TaskUsage({ task }: { task: TaskRecord }) {
@@ -116,7 +148,7 @@ export function TaskUsage({ task }: { task: TaskRecord }) {
   const interval = open && ['running', 'queued', 'awaiting_login'].includes(task.status) ? 10000 : false
   const { data, error } = useQuery({ queryKey: ['usage', task.task_id, task.run_number, task.status, selected], enabled: open,
     refetchInterval: interval,
-    queryFn: async () => (await api.get<RunSummary & { items: (Usage & { source_id: string; purpose: string })[] }>(
+    queryFn: async () => (await api.get<RunSummary & { exceptions?: { at: string; reason: string }[]; items: (Usage & { source_id: string; purpose: string })[] }>(
       `/tasks/${task.task_id}/usage`, { params: { run_number: selected } })).data })
   const history = useQuery({ queryKey: ['usage-history', task.task_id, task.run_number, task.status, offset], enabled: open,
     refetchInterval: interval,
@@ -125,32 +157,54 @@ export function TaskUsage({ task }: { task: TaskRecord }) {
   const pairs = task.storage.rotation_pairs
   const index = task.storage.rotation_index ?? 0
   return <><details className="config-summary" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{task.started_at ? `第 ${task.run_number} 轮 · ${task.statistics_complete ? `已发起 ${task.requests_used} 次请求` : '未完整统计'}` : '请求统计 · 待启动'} · 上限 {task.request_budget ?? '不限'}
+    <summary>运行历史与请求统计 · {task.started_at ? `第 ${task.run_number} 轮 · ${task.statistics_complete ? `已发起 ${task.requests_used} 次请求` : '未完整统计'}` : '待启动'} · 上限 {task.request_budget ?? '不限'}
       {task.storage.enable_comments && ` · 评论 ${task.round_comments} / ${task.storage.comment_per_round ?? '沿用累计上限'}`}
       {!!task.storage.refresh_budget && ` · 状态刷新 ${task.refresh_used} / ${task.storage.refresh_budget}`}</summary>
     {error && <p role="alert">{errorText(error)}</p>}
     {selected !== undefined && <button type="button" onClick={() => setSelected(undefined)}>返回本轮</button>}
     {data?.started_at && <p>第 {data.run_number} 轮 · 新增 {data.new_content_count ?? '—'} 条 · 每条新增内容平均请求数 {data.requests_per_content ?? '—'}</p>}
+    {data?.started_at && <p>搜索查询 {data.search_count ?? '—'} · 安全验证 {data.verification_count ?? '—'} · 采集异常 {data.exception_count ?? '—'} · 重复内容 {data.duplicate_count ?? '—'}
+      {data.next_run_at && ` · 当时预计下次运行 ${beijing(data.next_run_at)}`}</p>}
+    {data?.intake && <section className="intake-cost">
+      <h4>治理与请求成本 {data.intake.partial && <small>未完整统计</small>}</h4>
+      <dl>{[
+        ['搜索涉及内容', data.candidates], ['详情请求', data.detail_requests], ['新增内容', data.new_content_count],
+        ['当前其他无关', data.unrelated], ['未新增地点的补查', data.metadata_without_place], ['无关内容关联图片', data.unrelated_images],
+        ['总受控请求', data.requests_used], ['跳过详情', data.intake.skipped_details], ['入库前过滤', data.intake.filtered],
+        ['AI 校阅次数', data.intake.ai_calls], ['转人工复核', data.intake.pending_review],
+        ['AI 费用（元）', data.intake.ai_cost_cny ?? (data.intake.ai_calls ? '计价信息不足' : null)],
+      ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}</dl>
+      {!!data.intake.ai_calls && <small>模型输入 {data.intake.prompt_tokens ?? '—'} tokens · 输出 {data.intake.completion_tokens ?? '—'} tokens</small>}
+      {data.intake.partial && <small>新指标从升级后开始累计，缺失值以「—」表示。</small>}
+    </section>}
+    {data?.exceptions?.map((event, i) => <p key={i}>{beijing(event.at)}　{event.reason}</p>)}
     {data?.statistics_complete === false ? <p>第 {data.run_number} 轮未完整统计</p> : data?.items.length === 0 && <p>本轮尚无请求记录</p>}
     {data?.items.map(row => <p key={`${row.source_id}-${row.purpose}`}>
       {labels[row.purpose] || row.purpose} · 请求 {row.attempts} · 响应 {row.responses} · 复核 {row.reviews} · 预计可省 {row.would_skip} · 已跳过 {row.skipped}
       {row.purpose === 'metadata' && ` · 新增地点 ${row.new_place} · 仅属地 ${row.ip_only} · 无新增 ${row.no_gain}`}
+      {row.purpose === 'metadata' && !data.intake?.partial && ` · 未匹配 ${row.unmatched} · 解析失败 ${row.parse_errors} · 网络失败 ${row.network_errors}`}
     </p>)}
     {history.error && <p role="alert">{errorText(history.error)}</p>}
     {!!history.data?.total && <div className="table-scroll"><table className="admin-table">
-      <thead><tr>{['轮次', '开始时间', '结束时间', '请求次数', '新增内容', '平均请求 / 条'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+      <thead><tr>{['轮次', '开始时间', '结束时间', '耗时', '关键词', '搜索查询', '总请求', '安全验证', '采集异常', '新增内容', '新增评论', '重复内容', '平均请求 / 条'].map(label => <th key={label}>{label}</th>)}</tr></thead>
       <tbody>{history.data.items.map(run => <tr key={run.run_number}>
-        <td><button type="button" onClick={() => setSelected(run.run_number)}>第 {run.run_number} 轮</button></td>
+          <td><button type="button" onClick={() => setSelected(run.run_number)}>第 {run.run_number} 轮</button>
+            {run.intake && !run.intake.partial && <small className="cell-secondary">过滤 {run.intake.filtered} · 跳过详情 {run.intake.skipped_details}</small>}
+            {(!run.statistics_complete || run.verification_count == null || run.duplicate_count == null || run.intake?.partial) &&
+              <small className="cell-secondary">未完整统计</small>}</td>
         <td>{run.started_at ? beijing(run.started_at) : '—'}</td><td>{run.finished_at ? beijing(run.finished_at) : '—'}</td>
+        <td>{elapsed(run.elapsed_seconds)}</td><td>{run.keyword_count ?? '—'}</td><td>{run.search_count ?? '—'}</td>
         <td>{run.statistics_complete ? run.requests_used : '未完整统计'}</td>
-        <td>{run.new_content_count ?? '—'}</td><td>{run.requests_per_content ?? '—'}</td>
+        <td>{run.verification_count ?? '—'}</td><td>{run.exception_count ?? '—'}</td>
+        <td>{run.new_content_count ?? '—'}</td><td>{run.new_comment_count ?? '—'}</td><td>{run.duplicate_count ?? '—'}</td><td>{run.requests_per_content ?? '—'}</td>
       </tr>)}</tbody>
     </table>
+    <small>点击轮次查看请求明细和异常原因。历史指标缺失表示未完整统计，耗时包含暂停和等待。</small>
     {history.data.total > limit && <div className="task-actions">
       <button disabled={!offset} onClick={() => setOffset(offset - limit)}>上一页</button>
       <button disabled={offset + limit >= history.data.total} onClick={() => setOffset(offset + limit)}>下一页</button>
     </div>}</div>}
   </details>
-  {pairs && <p className="muted">轮换 {index + 1} / {pairs.length} · 优先采集首页 · {pairs[index].join('、')}</p>}
+  {!!pairs?.length && <p className="muted">轮换 {index + 1} / {pairs.length} · 优先采集起始页 · {pairs[index].join('、')}　下轮预计 · {task.pending_keywords?.rotation_pairs.length === 0 ? '取消轮换' : ((task.pending_keywords && JSON.stringify(task.pending_keywords.rotation_pairs) !== JSON.stringify(pairs)) ? task.pending_keywords.rotation_pairs[0] : pairs[(index + 1) % pairs.length]).join('、')}</p>}
   {task.crawler_type === 'search' && task.started_at && <KeywordYield task={task} />}</>
 }

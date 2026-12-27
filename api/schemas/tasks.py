@@ -8,7 +8,7 @@ import os
 from datetime import datetime
 from uuid import UUID
 from typing import Any, Optional, Literal
-from pydantic import ConfigDict, BaseModel, Field, field_validator, model_validator
+from pydantic import ConfigDict, BaseModel, Field, StrictInt, field_validator, model_validator
 
 from .crawler import (
     MAX_API_LIMIT_COUNT,
@@ -39,6 +39,25 @@ class RecoveryPolicy(str, Enum):
     MANUAL = "manual"
 
 
+class KeywordPreview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    keyword_groups: list[dict] = Field(min_length=1, max_length=100)
+    keyword_operator: Literal['any', 'all'] = 'any'
+    rotation_groups: list[list[StrictInt]] = Field(default_factory=list, max_length=50)
+
+    def preview(self):
+        from config.task_filters import keyword_plan, validate_filters
+        filters = self.model_dump(exclude={'rotation_groups'})
+        validate_filters('search', filters)
+        return keyword_plan(filters, self.rotation_groups)
+
+
+class ScheduleAction(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool = Field(strict=True)
+    expected_fingerprint: str = Field(min_length=64, max_length=64)
+
+
 class TaskCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(default="未命名采集任务", min_length=1, max_length=255)
@@ -62,7 +81,9 @@ class TaskCreateRequest(BaseModel):
     enable_sub_comments: bool = False
     enable_media: bool = False
     start_page: int = Field(default=1, ge=1)
-    request_interval: float = Field(default=5.0, ge=0.1, le=3600)
+    request_interval: float = Field(default=5.0, ge=2, le=3600)
+    exclude_irrelevant: bool = False
+    enable_metadata: bool = True
     request_budget: Optional[int] = Field(default=None, ge=1, le=1_000_000, strict=True)
     authorization_until: Optional[datetime] = None
 
@@ -81,6 +102,10 @@ class TaskCreateRequest(BaseModel):
     )
     recovery_policy: RecoveryPolicy = RecoveryPolicy.AUTO
     schedule_interval_minutes: Optional[int] = Field(default=None, ge=5, le=525600, strict=True)
+    schedule_mode: Optional[Literal['manual', 'interval', 'daily']] = None
+    schedule_times: list[str] = Field(default_factory=list, max_length=1440)
+    min_interval_minutes: Optional[int] = Field(default=None, ge=5, le=525600, strict=True)
+    rotation_groups: Optional[list[list[StrictInt]]] = Field(default=None, max_length=50)
     storage: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator(
@@ -99,10 +124,29 @@ class TaskCreateRequest(BaseModel):
     @model_validator(mode="after")
     def validate_targets(self) -> "TaskCreateRequest":
         from config.capabilities import validate_config
+        from config.task_filters import keyword_plan
+        import re
+
+        if self.schedule_mode == 'daily' or self.schedule_times:
+            if self.schedule_mode not in (None, 'daily') or not self.schedule_times or self.schedule_interval_minutes:
+                raise ValueError('每日计划需要至少一个开始时间，不能同时设置固定周期')
+            if any(not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', t) for t in self.schedule_times):
+                raise ValueError('每日开始时间须为北京时间 HH:MM')
+            self.schedule_times = sorted(set(self.schedule_times))
+            self.schedule_mode = 'daily'
+            self.min_interval_minutes = self.min_interval_minutes or 60
+        elif self.min_interval_minutes or (self.schedule_mode == 'interval' and not self.schedule_interval_minutes) or (
+            self.schedule_mode == 'manual' and self.schedule_interval_minutes
+        ):
+            raise ValueError('请核对运行方式和间隔')
 
         validate_config(
             self.platform.value, self.crawler_type.value, self.filters, self.enable_media
         )
+        if self.rotation_groups:
+            if self.platform.value not in ('xhs', 'dy', 'wb') or not self.filters.get('keyword_groups'):
+                raise ValueError('轮换需要三平台关键词搜索分组')
+            keyword_plan(self.filters, self.rotation_groups)
         if groups := self.filters.get("keyword_groups"):
             self.targets = list(
                 dict.fromkeys(term for group in groups for term in group["terms"])
@@ -138,6 +182,14 @@ class TaskCreateRequest(BaseModel):
 
 class TaskUpdateRequest(TaskCreateRequest):
     expected_fingerprint: str = Field(min_length=64, max_length=64)
+
+
+class TaskPolicyPatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    expected_fingerprint: str = Field(min_length=64, max_length=64)
+    request_interval: float = Field(default=5, ge=2, le=3600)
+    enable_metadata: bool = True
+    exclude_irrelevant: bool = False
 
 
 class AccountSelection(BaseModel):
@@ -233,8 +285,17 @@ class TaskResponse(BaseModel):
     proxy_pool_id: Optional[str] = None
     save_option: str
     storage: dict[str, Any]
+    effective_request_interval: Optional[float] = None
     recovery_policy: str
     schedule_interval_minutes: Optional[int] = None
+    schedule_mode: str = 'manual'
+    schedule_times: list[str] = Field(default_factory=list)
+    min_interval_minutes: Optional[int] = None
+    schedule_enabled: bool = False
+    schedule_planned_at: Optional[str] = None
+    earliest_run_at: Optional[str] = None
+    last_round_end: Optional[str] = None
+    pending_keywords: Optional[dict[str, Any]] = None
     next_run_at: Optional[str] = None
     run_number: int = 0
     request_budget: Optional[int] = None
@@ -339,6 +400,9 @@ class AccountUpdateRequest(AccountSettings):
 
 class AccountResponse(BaseModel):
     account_id: str
+    metadata_misses: int = 0
+    metadata_paused: bool = False
+    metadata_shared: bool = False
     source_id: Optional[str] = None
     last_business_at: Optional[str] = None
     name: str

@@ -11,6 +11,7 @@ interface Impact {
   tasks: { task_id: string; name: string }[]
   blocked_tasks: string[]
   confirmation: string
+  sources?: string[]
 }
 
 export function DeleteRecords({
@@ -76,6 +77,7 @@ export function DeleteRecords({
             <strong>{preview.data.comment_count} 条评论</strong>
           </div>
           <p className="notice">
+            {!!preview.data.sources?.length && <>涉及来源　{preview.data.sources.map(s => s === 'workbuddy' ? 'Workbuddy' : 'Glimmer').join('、')}。 </>}
             将永久删除以上数据库记录及所有任务关联。删除内容包含其评论，删除评论包含其子评论。累计采集量仍计入任务配额。
           </p>
           {!!preview.data.tasks.length && (

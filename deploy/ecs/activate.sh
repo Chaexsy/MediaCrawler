@@ -16,6 +16,27 @@ compose=(docker compose -p birdie-return-home-crawler -f "$dir/source/deploy/ecs
 old=(docker compose -p birdie-return-home-crawler -f "$previous/source/deploy/ecs/docker-compose.yml")
 [[ $dir != "$previous" && -f $dir/image-id.txt ]]
 [[ $(docker image inspect -f '{{.Id}}' "birdie-return-home-crawler:$MEDIACRAWLER_RELEASE") == "$(cat image-id.txt)" ]]
+# The frontend is built in Docker. Validate the exact shipped assets before stopping services.
+if [[ ! -f $dir/source/api/webui/index.html ]]; then
+  ui_container=$(docker create "$(cat image-id.txt)")
+  trap 'docker rm "$ui_container" >/dev/null' EXIT
+  ui_tmp=$(mktemp -d "$dir/webui.XXXXXXXX")
+  docker cp "$ui_container:/app/api/webui/." "$ui_tmp/"
+  test -s "$ui_tmp/index.html"
+  docker rm "$ui_container" >/dev/null
+  trap - EXIT
+  mkdir -p "$dir/source/api"
+  if [[ -d $dir/source/api/webui ]]; then
+    mv "$dir/source/api/webui" "$dir/webui.incomplete"
+  fi
+  mv "$ui_tmp" "$dir/source/api/webui"
+fi
+test -s "$root/shared/douyin-pc/device.key"
+staging=${MEDIACRAWLER_STAGING_DIR:-/srv/birdieminio/birdie-crawler-staging}
+if [[ ! -d $staging || ! -w $staging || -L $staging || $(stat -c %d "$staging") == $(stat -c %d /) ]]; then
+  echo 'Media staging requires a writable directory on the mounted data disk.' >&2
+  exit 1
+fi
 # Validate file contents inside the final image, including the generated entry page.
 docker run --rm -i --network none --workdir /app "birdie-return-home-crawler:$MEDIACRAWLER_RELEASE" sh -c 'sha256sum --quiet -c -' < "$dir/source/sources.sha256"
 oldcompose(){ MEDIACRAWLER_RELEASE=$(basename "$previous") "${old[@]}" "$@"; }
@@ -33,6 +54,7 @@ import json, urllib.request, urllib.error
 base='http://127.0.0.1:8790/api/'
 def get(path):return json.load(urllib.request.urlopen(base+path,timeout=4))
 assert get('crawler/status')['status'] in ('idle','error'), 'active legacy crawler'
+assert not get('workers/workbuddy-pc/status')['current'], 'active Workbuddy import'
 try:
  for status in ('queued','running','pausing','stopping'):
   assert not get('tasks?limit=1&status='+status)['total'], 'active tasks'
@@ -75,6 +97,16 @@ rollback(){
 }
 trap rollback ERR
 oldcompose stop
+# Preserve resumable transfers during the first switch to the data disk.
+old_staging=$root/shared/workbuddy-pc/staging
+if [[ -d $old_staging && ! -e $staging/.migrated ]]; then
+  for part in "$old_staging"/*.part; do
+    [[ -f $part && ! -L $part ]] || continue
+    cp -n -- "$part" "$staging/"
+    cmp "$part" "$staging/$(basename "$part")"
+  done
+  touch "$staging/.migrated"
+fi
 profile_backup=$root/backups/browser_profiles_${MEDIACRAWLER_RELEASE}_$(date -u +%Y%m%dT%H%M%SZ).tar.gz
 tar -C "$root/shared/browser_data" -czf "$profile_backup" .
 gzip -t "$profile_backup"
@@ -135,7 +167,9 @@ elif [[ $revision != current ]]; then
   echo 'Unexpected Alembic revision check output' >&2; false
 fi
 # Task deletion removes exclusively owned results and task metadata.
-for table in crawler_accounts crawler_sources crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_query_hits crawler_content_changes crawler_account_switches crawler_task_runs crawler_media_jobs xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
+admin_sql "GRANT DELETE ON media_crawler.crawler_content_sources TO $app_account"
+admin_sql "GRANT DELETE ON media_crawler.crawler_workbuddy_media TO $app_account"
+for table in crawler_accounts crawler_sources crawler_tasks crawler_task_shards crawler_task_logs crawler_events crawler_proxy_leases crawler_artifact_cleanup crawler_checkpoints crawler_task_content_map crawler_task_comment_map crawler_query_hits crawler_content_changes crawler_account_switches crawler_task_runs crawler_media_jobs crawler_content_exclusions crawler_intake_reviews xhs_note xhs_note_comment douyin_aweme douyin_aweme_comment tieba_note tieba_comment weibo_note weibo_note_comment; do
   admin_sql "GRANT DELETE ON media_crawler.$table TO $app_account"
 done
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120

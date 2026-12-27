@@ -38,12 +38,31 @@ def client():
                  http_client=PoolManager(timeout=Timeout(connect=3, read=25), retries=False))
 
 
+def min_free_gib():
+    return float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6"))
+
+
 def free_space_gib():
-    return shutil.disk_usage(Path("data") if Path("data").exists() else Path.cwd()).free / 2**30
+    staging = os.getenv("CRAWLER_MEDIA_STAGING_DIR")
+    directory = Path(staging) if staging else Path("data")
+    if staging:
+        # A missing bind mount must never redirect uploads to the container layer.
+        if not directory.is_dir() or directory.stat().st_dev == Path.cwd().stat().st_dev:
+            raise OSError("媒体中转盘未挂载")
+    elif not directory.exists():
+        directory = Path.cwd()
+    return shutil.disk_usage(directory).free / 2**30
+
+
+def has_space(required_bytes=0):
+    try:
+        return free_space_gib() >= min_free_gib() + required_bytes / 2**30
+    except OSError:
+        return False
 
 
 def check_space():
-    if free_space_gib() < float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6")):
+    if not has_space():
         raise ctx.BoundaryExit("media_disk")
 
 
@@ -52,14 +71,37 @@ def disk_warning():
         available = f"剩余 {free_space_gib():.2f} GiB"
     except OSError:
         available = "剩余空间读取失败"
-    minimum = float(os.getenv("CRAWLER_MEDIA_MIN_FREE_GIB", "6"))
-    return f"图片存储空间不足，{available}，暂停阈值 {minimum:g} GiB"
+    return f"媒体中转盘空间不足或不可用，{available}，暂停阈值 {min_free_gib():g} GiB"
+
+
+def disk_status():
+    minimum = min_free_gib()
+    media_warning = max(minimum, float(os.getenv('CRAWLER_MEDIA_WARN_GIB', '12')))
+    system_warning = float(os.getenv('CRAWLER_SYSTEM_WARN_GIB', '8'))
+    warnings = {}
+    try:
+        media = free_space_gib()
+    except OSError:
+        media = None
+        warnings['unavailable'] = '媒体中转盘不可用，请检查数据盘挂载'
+    else:
+        if media < minimum:
+            warnings['blocked'] = f'媒体中转盘剩余 {media:.2f} GiB，低于 {minimum:g} GiB，暂停新文件上传'
+        elif media < media_warning:
+            warnings['media'] = f'媒体中转盘剩余 {media:.2f} GiB，低于预警值 {media_warning:g} GiB'
+    system = shutil.disk_usage('/').free / 2**30
+    if system < system_warning:
+        warnings['system'] = f'系统盘剩余 {system:.2f} GiB，低于预警值 {system_warning:g} GiB'
+    return dict(system_free_gib=round(system, 2), media_free_gib=round(media, 2) if media is not None else None,
+                system_warn_gib=system_warning, media_warn_gib=media_warning, min_free_gib=minimum,
+                warnings=warnings)
 
 
 def object_keys(row):
-    if getattr(row, "video_preview_key", None):
-        return [row.video_preview_key]
-    return json.loads(getattr(row, "image_object_keys", None) or "[]")
+    keys = json.loads(getattr(row, "image_object_keys", None) or "[]")
+    if getattr(row, 'video_preview_key', None) and row.video_preview_key not in keys:
+        keys.insert(0, row.video_preview_key)
+    return keys
 
 
 def read_image(platform, key):
@@ -104,9 +146,10 @@ def encode(plan):
 def enqueue(db, task, shard, source, row, raw):
     options = image_plan(task.platform, raw)
     row.media_updated_at = int(time.time() * 1000)
-    row.image_object_keys = "[]"
+    row.image_object_keys = row.image_object_keys or '[]'
     if not any(options):
-        row.media_status = "missing" if options else "none"
+        if not object_keys(row):
+            row.media_status = "missing" if options else "none"
         return
     prefix = datetime.now(LOCAL_TIME).strftime(f"media/crawler-{task.platform}/%Y/%m/")
     remaining = []
@@ -120,7 +163,7 @@ def enqueue(db, task, shard, source, row, raw):
 
 
 def can_store_media(row):
-    return row is not None and not row.withdrawn and row.lead_status in lead_state.OPEN_STATES
+    return row is not None and not row.withdrawn and row.lead_status in (*lead_state.OPEN_STATES, 'resolved')
 
 
 async def owned_job(db, task, shard, key):
@@ -148,6 +191,9 @@ async def reserve_destination(key, plan):
             if obj.writer_lease and obj.writer_lease != shard.lease_token:
                 busy = await db.scalar(select(m.CrawlerTaskShard.shard_id).where(
                     m.CrawlerTaskShard.lease_token == obj.writer_lease))
+                if not busy:
+                    busy = await db.scalar(select(m.WorkbuddyRun.batch).where(
+                        m.WorkbuddyRun.lease == obj.writer_lease, m.WorkbuddyRun.lease_until > utcnow()))
             if not busy:
                 obj.writer_lease = shard.lease_token
                 receipt["key"] = obj.object_key
@@ -176,10 +222,10 @@ async def save_progress(key, plan, *, commit_image=False, failure=False):
             return False
         if commit_image:
             if receipt["role"] == "image":
-                keys = object_keys(row)
+                keys = json.loads(row.image_object_keys or '[]')
                 if receipt["key"] not in keys:
                     row.image_object_keys = json.dumps([*keys, receipt["key"]])
-            else:
+            elif not row.video_preview_key or receipt['role'] == 'first_frame':
                 row.video_preview_key = receipt["key"]
                 row.video_preview_source = receipt["role"]
             plan.pop("receipt")
@@ -240,6 +286,7 @@ async def transfer(downloader, key, plan):
 
 async def drain(get_downloader):
     """Run on login and after every admission. Do not hold the queue lock over network I/O."""
+    retries = 0
     while True:
         async with ctx.ownership() as (db, task, shard):
             job = await db.scalar(select(m.CrawlerMediaJob).where(
@@ -264,9 +311,14 @@ async def drain(get_downloader):
         try:
             client()
             await transfer(get_downloader(), key, plan)
+            retries = 0
         except httpx.RequestError:
             await save_progress(key, plan, failure=True)
             raise ctx.BoundaryExit("media_fetch") from None
         except STORAGE_ERRORS:
             await save_progress(key, plan, failure=True)
-            raise ctx.BoundaryExit("media_storage") from None
+            if retries >= 2:
+                raise ctx.BoundaryExit("media_storage") from None
+            # Reload the saved receipt and check ownership again before retrying.
+            retries += 1
+            await asyncio.sleep(5 * retries)

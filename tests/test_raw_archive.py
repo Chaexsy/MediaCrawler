@@ -31,7 +31,7 @@ async def records(repo):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,expected", [("observe", 41), ("apply", 16)])
+@pytest.mark.parametrize("mode,expected", [("observe", 23), ("apply", 16)])
 async def test_xhs_same_page_cost_replay_with_encrypted_archive(repo, monkeypatch, mode, expected):
     """Seven first hits exist. Only the final two notes need a place from a share page."""
     import config
@@ -93,7 +93,7 @@ async def test_xhs_same_page_cost_replay_with_encrypted_archive(repo, monkeypatc
     assert all(note.source_keyword == "先前记录" for note in notes if note.note_id in ids[:7])
     usage = {row["purpose"]: row for row in (await task_usage(repo, tid, 1))["items"]}
     assert usage["metadata"]["new_place"] == 2
-    assert usage["metadata"]["attempts"] == (2 if mode == "apply" else 20)
+    assert usage["metadata"]["attempts"] == 2
     assert sum(row["responses"] for row in usage.values()) == expected
 
 

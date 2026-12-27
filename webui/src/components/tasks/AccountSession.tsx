@@ -44,7 +44,10 @@ export function AccountSession({ id, name, onClose }: {
           {showVerification && <BrowserVerification task={job} shard={shard} preparing={false} openingError=""
             onClose={() => setShowVerification(false)} />}
         </> : shard?.status === 'awaiting_login' && job.login_type === 'qrcode' ? (
-          <LoginQR task={id} shard={shard.shard_id} />
+          <>
+            <LoginQR task={id} shard={shard.shard_id} />
+            {job.platform === 'dy' && <small>也可直接扫描本地 PC 浏览器中的二维码。首次登录会重启浏览器复核，请等待结果。</small>}
+          </>
         ) : <p role="status">{job.status === 'queued' ? '正在排队…' : '正在检查登录状态…'}</p>}
         <div className="task-actions">
           <button disabled={stop.isPending || job.status === 'stopping'} onClick={() => stop.mutate()}>取消验证</button>

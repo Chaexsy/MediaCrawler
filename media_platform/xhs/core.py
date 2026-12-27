@@ -37,7 +37,7 @@ from tenacity import RetryError
 
 import config
 from config.regions import public_ip_location
-from database import task_mapping as managed, lead_state
+from database import task_mapping as managed, lead_state, content_intake
 from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader, MediaType
 from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
@@ -96,7 +96,7 @@ async def save_managed_page(crawler, candidates, id_field):
         if lead_state.explicit_withdrawal(item) or lead_state.explicit_withdrawal(item.get("note_card") or {}):
             await managed.save("xhs", {"note_id": identity, "withdrawn": True, "_observation": page_observation})
             continue
-        if identity in history.closed:
+        if identity in history.closed or await content_intake.skip_note(identity, item, page_observation):
             continue
         refresh = identity in history.refresh and identity not in seen
         previous = identity in completed
@@ -132,7 +132,8 @@ async def save_managed_page(crawler, candidates, id_field):
         finally:
             lead_state.refreshing.reset(token)
         if not detail:
-            managed.count_page("unavailable")
+            if not await content_intake.skip_detail('xhs', identity, count=False):
+                managed.count_page("unavailable")
             continue
         if str(detail.get("note_id")) != identity:
             raise DataFetchError("小红书详情与候选笔记不匹配")
@@ -521,6 +522,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
         utils.logger.info(f"[get_note_detail_async_task] Begin get note detail, note_id: {note_id}")
         async with semaphore:
             try:
+                if config.CRAWLER_TYPE == 'detail' and await content_intake.skip_detail('xhs', note_id):
+                    return None
                 if config.CRAWLER_TYPE == "detail" and getattr(config, "XHS_REFRESH_TARGET_SESSION", False):
                     from tools.platform_errors import SessionTargetUnavailable
                     note_detail = await self.xhs_client.get_note_by_id_from_html(note_id, "", "", enable_cookie=True)
@@ -543,6 +546,16 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         utils.logger.warning(f"[skip] Failed to get note detail, Id: {note_id}, 跳过继续")
                         return None
 
+                if managed.active() and str(note_detail.get('note_id')) == str(note_id):
+                    note_detail['_observation'] = lead_state.latest.get()
+                    decision = await content_intake.prepare('xhs', note_id, note_detail)
+                    if decision:
+                        note_detail['_intake_decision'] = decision
+                        if decision.excluded:
+                            note_detail.update(xsec_token=xsec_token, xsec_source=xsec_source)
+                            await xhs_store.update_xhs_note(note_detail)
+                            await self.download_media(note_detail)
+                            return None
                 missing_place = not xhs_store.extract_note_location(note_detail)
                 missing_ip_location = not public_ip_location(note_detail)
                 if (note_detail.get("note_id") == note_id and not lead_state.explicit_withdrawal(note_detail)
@@ -554,6 +567,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         matched=bool(metadata) or getattr(self.xhs_client, "last_metadata_matched", False) is True,
                         new_place=bool(missing_place and metadata.get("location")),
                         new_ip=bool(missing_ip_location and metadata.get("ip_location")),
+                        failure=getattr(self.xhs_client, 'last_metadata_failure', None),
                     )
                     if missing_place and metadata.get("location"):
                         note_detail["location"] = metadata["location"]

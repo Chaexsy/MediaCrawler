@@ -9,8 +9,8 @@ from datetime import timedelta
 import sqlalchemy as sa
 
 from database.task_models import RuntimeHeartbeat
-from . import bird_model
-from .bird_governance import AI_QUEUE, TABLES, pending
+from . import bird_model, media_store, model_usage
+from .bird_governance import AI_QUEUE, TABLES, needs_technical_review, pending
 from .task_store import iso, utcnow
 from .verification_notice import send_dingtalk
 
@@ -43,7 +43,8 @@ async def locked(repo):
 
 
 async def begin(repo):
-    async with locked(repo) as (beat, state, _):
+    async with locked(repo) as (beat, state, db):
+        await model_usage.ensure_meter(db)
         now = utcnow()
         if beat.started_at and now - beat.started_at < STALE:
             return False
@@ -134,8 +135,34 @@ def detail_text(detail):
     return "\n".join(rows)
 
 
-async def notify(problem, detail=None):
-    title = "鸟宝回家 · 数据治理异常"
+async def check_storage(repo):
+    storage = media_store.disk_status()
+    storage['checked_at'] = iso(utcnow())
+    warnings = storage['warnings']
+    async with locked(repo) as (_, state, _):
+        state['storage'] = storage
+        last = state.get('disk_alert', {})
+        if not warnings:
+            if state.pop('disk_alert', None):
+                log(state, '磁盘容量已恢复正常')
+            return
+        # Free space fluctuates between samples. Notify on level changes only.
+        codes = sorted(warnings)
+        if last.get('codes') == codes and (last.get('sent') or time.time() - last['at'] < 300):
+            return
+        claim = {'codes': codes, 'at': time.time()}
+        state['disk_alert'] = claim
+        message = '。'.join(warnings.values())
+        log(state, message, '告警')
+    sent = await notify(message, title='鸟宝回家 · 磁盘容量告警')
+    async with locked(repo) as (_, state, _):
+        if state.get('disk_alert') == claim:
+            state['disk_alert']['sent'] = sent
+            log(state, '磁盘告警已送达钉钉' if sent else '磁盘告警未确认送达，5 分钟后重试',
+                '通知' if sent else '异常')
+
+
+async def notify(problem, detail=None, *, title="鸟宝回家 · 数据治理异常"):
     diagnostic = detail_text(detail)
     text = f"### {title}\n\n{problem}\n\n{diagnostic}\n\n[查看治理日志]({CONSOLE})"
     try:
@@ -172,15 +199,16 @@ async def snapshot(repo):
                          count(table.bird_ai_status == "已校阅"), count(table.bird_category == "丢失寻鸟"),
                          count(table.bird_reward == "有偿"), count(table.bird_reward == "无偿"),
                          count(table.bird_reward == "未说明"),
-                         count(sa.and_(table.bird_method == "技术失败", table.bird_review.is_(True)))).select_from(table)
+                         count(needs_technical_review(table))).select_from(table)
 
     async with repo.sessions() as db:
         beat = await db.get(RuntimeHeartbeat, INSTANCE)
+        usage = await model_usage.snapshot(db)
         rows = (await db.execute(sa.union_all(*(metrics(t) for t in TABLES.values())))).all()
     names = ["total", "pending", "review", "queued", "failed", "completed", "lost", "paid", "unpaid", "unspecified", "technical"]
     totals = dict(zip(names, map(sum, zip(*rows))))
     if not beat:
-        return {"status": "等待启动", "enabled": True, "counts": totals, "logs": []}
+        return {"status": "等待启动", "enabled": True, "counts": totals, "logs": [], "usage": usage}
     state = json.loads(beat.environment_json or "{}")
     error = incident(beat, state)
     status = "治理中" if beat.started_at else "运行正常"
@@ -192,4 +220,4 @@ async def snapshot(repo):
             "error": error, "error_detail": state.get("error_detail"), "counts": totals,
             "model": state.get("model"), "runs": state.get("runs", 0),
             "last_success": state.get("last_success"), "last_change": state.get("last_change"),
-            "logs": state.get("logs", [])}
+            "logs": state.get("logs", []), "usage": usage, "storage": state.get("storage")}

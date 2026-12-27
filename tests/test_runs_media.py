@@ -257,6 +257,33 @@ async def test_reuse_identical_image_bytes_across_albums_previews_and_runs(queue
 
 
 @pytest.mark.asyncio
+async def test_upload_outage_retries_saved_job_without_duplicate_objects(queue, monkeypatch):
+    await start(queue, monkeypatch, targets=['寻鸟'], enable_media=True)
+    monkeypatch.setenv('CRAWLER_MEDIA_MIN_FREE_GIB', '0')
+    bucket = Bucket()
+    monkeypatch.setattr(media_store, 'client', lambda: bucket)
+    monkeypatch.setattr(media_store, 'fetch_image', AsyncMock(return_value=('image', png('red'), 'png')))
+    monkeypatch.setattr(media_store, 'asyncio', SimpleNamespace(sleep=AsyncMock(), to_thread=asyncio.to_thread))
+    real_upload = media_store.upload
+    attempts = []
+
+    def upload(receipt, data):
+        attempts.append(receipt['key'])
+        if len(attempts) <= 3:
+            raise OSError('temporary storage outage')
+        real_upload(receipt, data)
+
+    monkeypatch.setattr(media_store, 'upload', upload)
+    raw = {'image_list': [{'url': 'https://img.xhscdn.com/test'}]}
+    assert await ctx.save('xhs', {'note_id': 'retry', '_media_raw': raw})
+    await media_store.drain(lambda: None)
+    assert len(attempts) == 4 and len(set(attempts)) == 1 and bucket.puts == [attempts[0]]
+    async with queue.sessions() as db:
+        assert (await db.scalar(select(ctx.TABLES['xhs'][0]))).media_status == 'ready'
+        assert await db.scalar(select(m.CrawlerMediaJob)) is None
+
+
+@pytest.mark.asyncio
 async def test_changed_bytes_after_interruption_cannot_replace_a_shared_object(queue, monkeypatch):
     tid, claim = await start(queue, monkeypatch, targets=["寻主"], enable_media=True)
     monkeypatch.setenv("CRAWLER_MEDIA_MIN_FREE_GIB", "0")

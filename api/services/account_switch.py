@@ -79,6 +79,9 @@ async def start_switch_login(repo, task_id, request):
             shards = await repo.shards(db, existing.task_id)
             return (await stored_counts(db, [task_view(existing, shards)]))[0]
         task, _, account = await switch_context(repo, db, task_id, request)
+        from . import douyin_pc
+        if douyin_pc.managed(task.platform) and (reason := await douyin_pc.blocked(db, task.proxy_pool_id)):
+            raise ValueError(reason)
         if task.platform not in MANAGED_PLATFORMS:
             raise ValueError("该平台不支持切换前验证登录")
         if request.force_qr and (task.platform != "xhs" or account.login_type != "qrcode"):
@@ -95,6 +98,7 @@ async def start_switch_login(repo, task_id, request):
             config_fingerprint=switch_hash(request), storage_json=json.dumps({
                 "switch_for": task_id, "force_qr": request.force_qr, "start_page": 1,
                 "request_interval": settings["request_interval"], "headless": False,
+                "exclude_irrelevant": False, "enable_metadata": False,
                 "enable_comments": False, "enable_sub_comments": False, "enable_media": False,
             }),
         )
@@ -163,7 +167,7 @@ async def switch_account(repo, task_id, request):
         task.current_page, task.current_offset = start_page, 0
         task.current_cursor = task.current_since_id = task.current_search_id = None
         task.current_worker_id = task.current_proxy_lease_id = task.heartbeat_at = None
-        task.next_run_at = None
+        task.next_run_at = task.schedule_planned_at = None
         if task.error_code == "account_missing":
             task.error_code = task.last_error = None
         task.checkpoint_version += 1

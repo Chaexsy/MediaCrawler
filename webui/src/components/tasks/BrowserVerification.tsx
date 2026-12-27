@@ -146,7 +146,7 @@ export function VerificationPanel({ name, state, endpoint, ticket, onClose, onEn
         <button aria-label="放大画面" disabled={!frame || zoom === 3} onClick={() => resize(zoom + 0.5)}><ZoomIn size={17} /></button>
         {zoom > 1 && <button aria-pressed={pan} onClick={() => setPan(!pan)}><Hand size={15} />{pan ? '返回操作' : '移动画面'}</button>}
       </div>
-      <div ref={screen} className={'verification-screen' + (pan ? ' panning' : '')} tabIndex={0} role="group" aria-label="ECS 浏览器操作区域"
+      <div ref={screen} className={'verification-screen' + (pan ? ' panning' : '')} tabIndex={0} role="group" aria-label="账号浏览器操作区域"
         style={{ aspectRatio: `${viewport.width} / ${viewport.height}` }}
         onPointerDown={(e) => pointer(e, 'down')} onPointerMove={(e) => pointer(e, 'move')}
         onPointerUp={(e) => pointer(e, 'up')} onPointerCancel={(e) => pointer(e, 'cancel')}
@@ -164,7 +164,7 @@ export function VerificationPanel({ name, state, endpoint, ticket, onClose, onEn
         {blocked ? <div className="verification-conflict" role="status">
           <p>{blocked.message}</p>
           <button className="primary" onClick={takeControl}>在此窗口接管</button>
-        </div> : frame ? <img ref={image} src={frame} draggable={false} alt="ECS 上的账号浏览器实时画面"
+        </div> : frame ? <img ref={image} src={frame} draggable={false} alt="账号浏览器实时画面"
           style={{ width: `${zoom * 100}%` }} onLoad={onFrameLoaded} onError={onFrameLoaded} />
           : <div className="verification-loading"><Loader2 className="spin" />正在连接浏览器…</div>}
       </div>

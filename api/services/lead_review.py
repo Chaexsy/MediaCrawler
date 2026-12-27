@@ -1,6 +1,7 @@
 """Operator decisions and per-run yield from actual query hits."""
 import json
 from collections import defaultdict
+from types import SimpleNamespace
 
 from sqlalchemy import func, select
 
@@ -35,6 +36,8 @@ async def review(repo, platform, result_id, request):
         if row.content_version != request.version:
             raise ValueError("原帖或复核状态已更新，请重新打开详情后核对")
         if row.lead_status != request.status:
+            from database.content_intake import invalidate
+            await invalidate(db, platform, getattr(row, key))
             fields = ["lead_status"]
             row.lead_status = request.status
             if row.withdrawn != (request.status == "withdrawn"):
@@ -86,7 +89,13 @@ async def keyword_yield(repo, task_id, run_number=None):
         if task.crawler_type != "search" or task.platform not in ("xhs", "dy", "wb") or not run:
             return dict(run_number=run, items=[])
         model, _, key = TABLES[task.platform]
-        membership = buckets(await repo.shards(db, task_id), json.loads(task.filters_json))
+        record = await db.get(m.CrawlerTaskRun, (task_id, run))
+        if record and record.query_snapshot_json:
+            snapshot = json.loads(record.query_snapshot_json)
+            membership = buckets([SimpleNamespace(shard_id=key, target=term)
+                                  for key, term in snapshot['shards'].items()], snapshot['filters'])
+        else:
+            membership = buckets(await repo.shards(db, task_id), json.loads(task.filters_json))
         usage = m.CrawlerRequestUsage
         attempts = dict((await db.execute(select(usage.shard_id, func.sum(usage.attempts)).where(
             usage.task_id == task_id, usage.run_number == run, usage.purpose != "refresh",

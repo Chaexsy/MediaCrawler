@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from sqlalchemy import delete, select, or_
+from sqlalchemy import delete, select, or_, update
 
 from database import task_models as m
 from database.task_mapping import TABLES, scope_key
@@ -79,6 +79,11 @@ async def selection(db, request):
     blocked = [
         task.name for task in tasks if task.status not in RESTING or task.task_id in busy
     ]
+    sources = []
+    if content_ids:
+        source = m.ContentSource
+        sources = sorted((s.business_id, s.channel, s.last_seen_at.isoformat()) for s in await db.scalars(
+            select(source).where(source.platform == request.platform, source.business_id.in_(content_ids))))
     fingerprint = hashlib.sha256(
         json.dumps(
             [
@@ -90,6 +95,7 @@ async def selection(db, request):
                 sorted(comment_ids),
                 sorted(row.id for row in content_maps),
                 sorted(row.id for row in comment_maps),
+                sources,
             ],
             sort_keys=True,
         ).encode()
@@ -99,6 +105,7 @@ async def selection(db, request):
         content_count=len(content_ids),
         comment_count=len(comment_ids),
         tasks=[dict(task_id=t.task_id, name=t.name) for t in tasks],
+        sources=sorted({channel for _, channel, _ in sources}),
         blocked_tasks=blocked,
         confirmation=fingerprint,
     )
@@ -129,6 +136,13 @@ async def remove(repo, request):
         await db.execute(delete(comments).where(comments.comment_id.in_(comment_ids)))
         await db.execute(delete(content).where(getattr(content, key).in_(content_ids)))
         if content_ids:
+            observation = m.WorkbuddyObservation
+            await db.execute(update(observation).where(observation.platform == request.platform,
+                observation.business_id.in_(content_ids)).values(deleted=True, raw_encrypted=None))
+            await db.execute(delete(m.ContentSource).where(m.ContentSource.platform == request.platform,
+                m.ContentSource.business_id.in_(content_ids)))
+            await db.execute(delete(m.WorkbuddyMedia).where(m.WorkbuddyMedia.platform == request.platform,
+                m.WorkbuddyMedia.result_id.in_(request.record_ids)))
             await db.execute(delete(m.CrawlerMediaJob).where(
                 m.CrawlerMediaJob.platform == request.platform,
                 m.CrawlerMediaJob.result_id.in_(request.record_ids)))

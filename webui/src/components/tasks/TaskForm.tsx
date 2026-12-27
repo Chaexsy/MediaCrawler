@@ -9,8 +9,10 @@ import api, {
   type ProxyPoolRecord,
   type TaskCreatePayload,
   type TaskRecord,
+  type ScheduleMode,
 } from '@/lib/api'
-import { KeywordGroups, initialKeywordGroups } from './KeywordGroups'
+import { KeywordGroups, initialKeywordGroups, keywordPayload, useKeywordPreview } from './KeywordGroups'
+import { ScheduleFields } from './RunSchedule'
 import { CitySelect, type CityChoice } from './CitySelect'
 
 export const publishWindows: Record<string, string> = {
@@ -64,15 +66,17 @@ export function TaskForm({
   const authorization = initial?.authorization_until
     ? new Date(Date.parse(initial.authorization_until) + 8 * 3600_000).toISOString().slice(0, 19)
     : ''
-  const [scheduled, setScheduled] = useState(!!initial?.schedule_interval_minutes)
   const [mode, setMode] = useState(initial?.crawler_type || 'search')
   const [comments, setComments] = useState(
     initial?.storage.enable_comments ?? true,
   )
   const [operator, setOperator] = useState<'any' | 'all'>(
-    initial?.filters.keyword_operator === 'all' ? 'all' : 'any',
+    (initial?.pending_keywords?.filters ?? initial?.filters)?.keyword_operator === 'all' ? 'all' : 'any',
   )
   const [groups, setGroups] = useState(() => initialKeywordGroups(initial))
+  const keywords = keywordPayload(groups, operator)
+  const preview = useKeywordPreview(keywords, mode === 'search')
+  const canSave = (hasAccount || !selected.length && !initial?.run_number) && (mode !== 'search' || !!preview.plan)
   const initialCity = initial?.filters.city
     ? {
         name: String(initial.filters.city),
@@ -114,14 +118,14 @@ export function TaskForm({
       className="task-form create-form"
       onSubmit={(e) => {
         e.preventDefault()
-        if (!hasAccount) return
+        if (!canSave) return
         const data = new FormData(e.currentTarget)
         const str = (k: string) => String(data.get(k) ?? '')
         const targets =
           mode === 'search'
             ? [
                 ...new Set(
-                  groups.flatMap((group) =>
+                  keywords.keyword_groups.flatMap((group) =>
                     group.terms.map((term) => term.trim()),
                   ),
                 ),
@@ -131,11 +135,12 @@ export function TaskForm({
                 .map((s) => s.trim())
                 .filter(Boolean)
         // An older task may omit the defaults and keyword groups shown by this form.
-        const keepFilters = initial && mode === initial.crawler_type &&
+        const sameFilters = initial && mode === initial.crawler_type &&
           period === initialPeriod && city?.name === initialCity?.name && city?.code === initialCity?.code &&
-          operator === (initial.filters.keyword_operator || 'any') &&
-          JSON.stringify(groups) === JSON.stringify(initialKeywordGroups(initial)) &&
           fields.every((field) => str(field.key) === String(initial.filters[field.key] ?? field.values[0]?.value ?? ''))
+        const keepFilters = sameFilters && operator === (initial.filters.keyword_operator || 'any') &&
+          JSON.stringify(keywords.keyword_groups) === JSON.stringify(keywordPayload(initialKeywordGroups(initial, false), operator).keyword_groups)
+        const scheduleMode = str('schedule_mode') as ScheduleMode
         const keepAccountOrder = initial && initial.account_ids.length === selected.length &&
           initial.account_ids.every((id) => selected.includes(id))
         save.mutate({
@@ -145,16 +150,16 @@ export function TaskForm({
           login_type: keepAccountOrder ? initial.login_type : available.find(a => a.account_id === selected[0])?.login_type || 'qrcode',
           targets,
           account_ids: keepAccountOrder ? initial.account_ids : selected,
-          proxy_pool_id: str('proxy') || null,
-          filters: keepFilters ? initial.filters : {
+          proxy_pool_id: platform === 'dy' ? null : str('proxy') || null,
+          rotation_groups: mode === 'search' && managed ? keywords.rotation_groups : undefined,
+          filters: keepFilters ? initial.filters : sameFilters && mode === 'search' ? {
+            ...initial.filters, keyword_operator: operator, keyword_groups: keywords.keyword_groups,
+          } : {
             ...Object.fromEntries(fields.map((f) => [f.key, str(f.key)])),
             ...(mode === 'search'
               ? {
                   keyword_operator: operator,
-                  keyword_groups: groups.map((group) => ({
-                    ...group,
-                    terms: group.terms.map((term) => term.trim()),
-                  })),
+                  keyword_groups: keywords.keyword_groups,
                 }
               : {}),
             ...(period && period !== 'legacy'
@@ -186,10 +191,12 @@ export function TaskForm({
           start_page: Number(str('page') || 1),
           request_interval: Number(str('interval')),
           ...(managed && {
+            exclude_irrelevant: data.has('exclude_irrelevant'),
+            enable_metadata: platform === 'xhs' && data.has('enable_metadata'),
             request_budget: str('request_budget') ? Number(str('request_budget')) : null,
             comment_per_post: Number(str('comment_per_post')) || null,
             comment_per_round: Number(str('comment_per_round')) || null,
-            savings_mode: str('savings_mode') === 'apply' ? 'apply' as const : 'observe' as const,
+            savings_mode: data.has('savings_mode') ? str('savings_mode') as 'apply' | 'observe' : initial?.storage.savings_mode ?? 'observe',
             refresh_budget: Number(str('refresh_budget') || 0),
             authorization_until: str('authorization_until')
               ? new Date(`${str('authorization_until')}+08:00`).toISOString()
@@ -198,7 +205,10 @@ export function TaskForm({
           headless: data.has('headless'),
           save_option: str('storage'),
           recovery_policy: str('recovery'),
-          schedule_interval_minutes: scheduled ? Number(str('schedule_interval')) : null,
+          schedule_mode: scheduleMode,
+          schedule_times: data.getAll('start_time').map(String),
+          min_interval_minutes: scheduleMode === 'daily' ? Number(str('minimum')) : null,
+          schedule_interval_minutes: scheduleMode === 'interval' ? Number(str('schedule_interval')) : null,
         })
       }}
     >
@@ -243,9 +253,36 @@ export function TaskForm({
           </select>
         </label>
       </div>
+      <ScheduleFields initial={initial} />
+      <h3>请求与采集策略</h3>
+      <div className="task-grid policy-fields">
+        <label>最小请求间隔（秒）
+          <input type="number" name="interval" min="2" max="3600" step="0.1"
+            defaultValue={initial?.storage.request_interval ?? 5} required />
+          {managed && <small>2～3,600 秒。按账号及共享来源计时，平台要求等待更久时优先执行。</small>}
+        </label>
+        {managed && <>
+          <label>每轮业务请求上限
+            <input type="number" name="request_budget" min="1" max="1000000"
+              placeholder="留空表示不限" defaultValue={initial?.request_budget ?? ''} />
+            <small>含重试、人工复核及媒体请求。当前轮已用 {initial?.requests_used ?? 0} 次。</small>
+          </label>
+          <label>无关内容过滤
+            <span><input type="checkbox" name="exclude_irrelevant" defaultChecked={initial?.storage.exclude_irrelevant} /> 过滤已确认的「其他无关」</span>
+            <small>7 天内复用判定。存疑内容先由 AI 校阅，仍存疑则保留待复核。</small>
+          </label>
+          {platform === 'xhs' && <label>地点补查
+            <span><input type="checkbox" name="enable_metadata" defaultChecked={initial?.storage.enable_metadata ?? true} /> 缺少地点时按授权补查</span>
+            <small>连续 20 次未新增地点将暂停补查，可在账号中心复核恢复。</small>
+          </label>}
+        </>}
+      </div>
       <h3>采集目标</h3>
       {mode === 'search' ? (
         <KeywordGroups
+          task={initial}
+          preview={preview}
+          managed={managed}
           groups={groups}
           operator={operator}
           onChange={setGroups}
@@ -317,24 +354,6 @@ export function TaskForm({
         一个月、半年、一年按 30、180、365 天计算。小红书的一天、一周、半年直接使用对应的原生筛选，一个月使用半年档后精确过滤，一年使用全部结果后精确过滤。
         城市 / 地点匹配地点、标题、正文和标签，可在日志查看排除原因。
       </p>
-      <h3>运行计划</h3>
-      <div className="task-grid">
-        <label>
-          运行方式
-          <select aria-label="运行方式" value={scheduled ? 'interval' : 'manual'} onChange={(e) => setScheduled(e.target.value === 'interval')}>
-            <option value="manual">手动运行</option>
-            <option value="interval">按间隔定时运行</option>
-          </select>
-        </label>
-        {scheduled && (
-          <label>
-            运行间隔（分钟）
-            <input name="schedule_interval" type="number" min="5" max="525600" required defaultValue={initial?.schedule_interval_minutes || 1440} />
-            <small>60 分钟为每小时，1440 分钟为每天。</small>
-          </label>
-        )}
-      </div>
-      {scheduled && <p className="notice">保存后点击“开始”启动首轮，后续按间隔运行。上一轮未完成时等待完成后再启动下一轮。暂停、停止会挂起定时运行，继续后恢复。已采集数据按任务累计去重。</p>}
       <h3>运行与存储</h3>
       <fieldset>
         <legend>采集账号</legend>
@@ -351,11 +370,11 @@ export function TaskForm({
                 {accountLabel(a)}
               </label>
             ))}
-          {!hasAccount && <small>{available.length ? '请选择采集账号。' : '该平台暂无账号，请先在账号中心添加。'}</small>}
+          {!hasAccount && <small>可先保存草稿，启动前请选择已登录的采集账号。</small>}
         </div>
       </fieldset>
       <div className="task-grid">
-        <label>
+        {platform !== 'dy' && <label>
           代理池
           <select name="proxy" defaultValue={initial?.proxy_pool_id || ''}>
             <option value="">直连</option>
@@ -367,7 +386,7 @@ export function TaskForm({
                 </option>
               ))}
           </select>
-        </label>
+        </label>}
         <label>
           存储方式
           <select
@@ -433,18 +452,6 @@ export function TaskForm({
             />
           </label>
         )}
-        <label>
-          请求间隔（秒，账号最低 5 秒）
-          <input
-            type="number"
-            name="interval"
-            min="0.1"
-            max="3600"
-            step="0.1"
-            defaultValue={initial?.storage.request_interval || 5}
-            required
-          />
-        </label>
         {managed && <>
           <label>
             每帖每轮评论上限
@@ -458,24 +465,18 @@ export function TaskForm({
             <small>评论和回复合计，按各项剩余额度中最小值执行。</small>
           </label>
           {mode !== 'detail' && (platform !== 'dy' || mode === 'creator') && <label>
-            {platform === 'xhs' ? '详情去重与地点补查' : '跨任务详情复用'}
+            详情去重与复用
             <select name="savings_mode" defaultValue={initial?.storage.savings_mode || 'observe'}>
               <option value="observe">先观察 · 记录预计可省请求</option>
               <option value="apply">实际节省 · 复用相同权限范围内的有效详情</option>
             </select>
-            <small>跨任务复用期为 6 小时。{platform === 'xhs' && '可在账号设置中开启地点补查。'}</small>
+            <small>跨任务复用期为 6 小时。</small>
           </label>}
           {mode !== 'detail' && <label>
             每轮状态刷新请求上限
             <input type="number" name="refresh_budget" min="0" max="100" required defaultValue={initial?.storage.refresh_budget ?? 0} />
             <small>0 关闭。刷新超过 6 小时的未结线索，计入任务及账号额度。{platform === 'xhs' && '仅检查本页再次命中的笔记。'}</small>
           </label>}
-          <label>
-            每轮业务请求上限
-            <input type="number" name="request_budget" min="1" max="1000000"
-              placeholder="留空表示不限" defaultValue={initial?.request_budget ?? ''} />
-            <small>含重试、人工复核及媒体请求。当前轮已用 {initial?.requests_used ?? 0} 次。</small>
-          </label>
           <label>
             任务截止时间（北京时间）
             <input type="datetime-local" name="authorization_until" step="1" defaultValue={authorization} />
@@ -528,11 +529,11 @@ export function TaskForm({
       )}
       {initial && (
         <p className="notice">
-          仅修改内容上限、请求预算或授权截止时间会保留分片统计和本轮请求计数。放宽已达到的内容上限后，任务等待手动继续并重新分页。修改其他配置后任务回到草稿，保留已采集数据，从配置的起始页执行。
+          已运行任务的关键词修改在下一轮生效。单独修改运行计划、预算或授权截止时间保留本轮进度。修改采集类型、筛选条件或起始页会重建分片并回到草稿。
         </p>
       )}
       <div className="form-footer">
-        <button className="primary" disabled={save.isPending || !options.data || !hasAccount}>
+        <button className="primary" disabled={save.isPending || !options.data || !canSave}>
           {save.isPending ? '正在保存…' : initial ? '保存修改' : '保存草稿'}
         </button>
         <button type="button" onClick={onClose}>

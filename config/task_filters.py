@@ -114,6 +114,42 @@ def search_queries(targets, filters):
     )
 
 
+def keyword_plan(filters, rotation_groups):
+    """Group numbers are one-based in the editor. Shards and rotations use actual query text."""
+    groups = filters['keyword_groups']
+    queries = search_queries([], filters)
+    membership = {}
+    rows = []
+    for number, group in enumerate(groups, 1):
+        terms = search_queries([], {'keyword_groups': [group]})
+        rows.append(terms)
+        for term in terms:
+            membership.setdefault(term, []).append(number)
+    pairs = []
+    assigned = set()
+    if rotation_groups and filters.get('keyword_operator') == 'all':
+        raise ValueError('组间为 AND 时无法独立轮换，请使用分别搜索各组')
+    for index, numbers in enumerate(rotation_groups or [], 1):
+        if len(numbers) != 2:
+            raise ValueError(f'第 {index} 对轮换需要恰好两组，当前为第 {numbers} 组')
+        pair = []
+        for number in numbers:
+            if not 1 <= number <= len(rows) or number in assigned:
+                raise ValueError(f'第 {index} 对中的第 {number} 组不存在或重复分配')
+            terms = rows[number - 1]
+            if len(terms) != 1:
+                raise ValueError(f'第 {number} 组生成多个搜索短语，请拆分后再轮换')
+            if len(membership[terms[0]]) != 1:
+                raise ValueError(f'第 {number} 组与第 {membership[terms[0]]} 组的搜索短语重复，无法独立轮换')
+            assigned.add(number)
+            pair.append(terms[0])
+        pairs.append(pair)
+    duplicate_groups = sorted({i for q in queries for i in membership.get(q, []) if len(membership[q]) > 1})
+    rotating = {term for pair in pairs for term in pair}
+    return dict(queries=queries, rotation_pairs=pairs, regular=[q for q in queries if q not in rotating],
+                duplicate_groups=duplicate_groups, group_queries=rows)
+
+
 def published_at(platform, item):
     value = item.get({"xhs": "time", "tieba": "publish_time"}.get(platform, "create_time"))
     if value in (None, "", 0, "0"):

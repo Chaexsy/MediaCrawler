@@ -17,11 +17,12 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.dialects.mysql import DATETIME, MEDIUMTEXT
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 Serial = BigInteger().with_variant(Integer, "sqlite")
+RequestTime = DateTime().with_variant(DATETIME(fsp=6), 'mysql')
 
 
 class CrawlerTask(Base):
@@ -42,6 +43,12 @@ class CrawlerTask(Base):
     storage_json = Column(Text, nullable=False, default="{}")
     recovery_policy = Column(String(32), nullable=False, default="auto")
     schedule_interval_minutes = Column(Integer, nullable=True)
+    schedule_times_json = Column(Text)
+    min_interval_minutes = Column(Integer)
+    schedule_enabled = Column(Boolean)
+    schedule_planned_at = Column(DateTime)
+    last_round_end = Column(DateTime)
+    pending_keywords_json = Column(Text().with_variant(MEDIUMTEXT(), "mysql"))
     next_run_at = Column(DateTime(timezone=True), nullable=True, index=True)
     run_number = Column(Integer, nullable=False, default=0)
     status = Column(String(32), nullable=False, default="draft", index=True)
@@ -92,6 +99,122 @@ class CrawlerTaskRun(Base):
     finished_at = Column(DateTime)
     new_content_count = Column(Integer)
     statistics_complete = Column(Boolean, nullable=False)
+    new_comment_count = Column(Integer)
+    duplicate_count = Column(Integer)
+    incidents_json = Column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    query_snapshot_json = Column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    summary_json = Column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    intake_json = Column(Text)
+
+
+class CrawlerContentExclusion(Base):
+    __tablename__ = 'crawler_content_exclusions'
+    platform = Column(String(12), primary_key=True)
+    content_id = Column(String(255), primary_key=True)
+    source_id = Column(String(36), primary_key=True)
+    grant_version = Column(Integer, primary_key=True)
+    category = Column(String(32), nullable=False)
+    method = Column(String(32), nullable=False)
+    text_hash = Column(String(64), nullable=False)
+    title_hash = Column(String(64))
+    visible_version = Column(String(64))
+    revision = Column(Integer, nullable=False)
+    decided_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class CrawlerIntakeReview(Base):
+    __tablename__ = 'crawler_intake_reviews'
+    review_key = Column(String(64), primary_key=True)
+    task_id = Column(String(36), nullable=False)
+    run_number = Column(Integer, nullable=False)
+    platform = Column(String(12), nullable=False)
+    content_id = Column(String(255), nullable=False)
+    payload = Column(Text)
+    state = Column(String(12), nullable=False)
+    claim_token = Column(String(36))
+    lease_until = Column(DateTime)
+    deadline = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    category = Column(String(32))
+    reason = Column(String(64))
+    __table_args__ = (Index('ix_intake_waiting', 'state', 'deadline'),)
+
+
+class ContentSource(Base):
+    __tablename__ = 'crawler_content_sources'
+    platform = Column(String(8), primary_key=True)
+    business_id = Column(String(255), primary_key=True)
+    channel = Column(String(16), primary_key=True)
+    first_seen_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, nullable=False)
+    keywords = Column(Text, nullable=False, default='[]')
+    conflicts = Column(Text, nullable=False, default='[]')
+
+
+class WorkbuddyObservation(Base):
+    __tablename__ = 'crawler_workbuddy_observations'
+    fingerprint = Column(String(64), primary_key=True)
+    platform = Column(String(8), nullable=False)
+    business_id = Column(String(255))
+    discovery_date = Column(String(10), nullable=False)
+    clue_id = Column(String(128), nullable=False)
+    observed_at = Column(DateTime, nullable=False)
+    raw_encrypted = Column(Text().with_variant(MEDIUMTEXT(), 'mysql'))
+    deleted = Column(Boolean, nullable=False, default=False)
+    __table_args__ = (Index('ix_workbuddy_observations_post', 'platform', 'business_id', 'observed_at'),)
+
+
+class WorkbuddyRun(Base):
+    __tablename__ = 'crawler_workbuddy_runs'
+    batch = Column(String(36), primary_key=True)
+    mode = Column(String(12), nullable=False)
+    start_day = Column(String(10))
+    end_day = Column(String(10))
+    status = Column(String(16), nullable=False, index=True, default='queued')
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    started_at = Column(DateTime)
+    finished_at = Column(DateTime)
+    lease = Column(String(36))
+    lease_until = Column(DateTime)
+    total = Column(Integer, nullable=False, default=0)
+    stats = Column(Text, nullable=False, default='{}')
+    errors = Column(Text, nullable=False, default='[]')
+
+
+class WorkbuddyJob(Base):
+    __tablename__ = 'crawler_workbuddy_jobs'
+    batch = Column(String(36), primary_key=True)
+    fingerprint = Column(String(64), primary_key=True)
+    status = Column(String(16), nullable=False)
+    result_id = Column(BigInteger)
+    platform = Column(String(8))
+    outcome = Column(String(16))
+    error = Column(String(255))
+
+
+class WorkbuddyMedia(Base):
+    __tablename__ = 'crawler_workbuddy_media'
+    platform = Column(String(8), primary_key=True)
+    result_id = Column(BigInteger, primary_key=True)
+    sha256 = Column(String(64), primary_key=True)
+    role = Column(String(16), primary_key=True)
+    object_key = Column(String(160), nullable=False)
+    size = Column(BigInteger, nullable=False)
+    ready = Column(Boolean, nullable=False, default=False)
+
+
+class PCControl(Base):
+    __tablename__ = "crawler_pc_controls"
+    request_id = Column(String(36), primary_key=True)
+    action = Column(String(8), nullable=False)
+    expected_version = Column(String(80), nullable=False)
+    affected_json = Column(Text, nullable=False)
+    status = Column(String(16), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    finished_at = Column(DateTime)
+    error = Column(String(255))
 
 
 class CrawlerMediaJob(Base):
@@ -328,7 +451,7 @@ class CrawlerAccount(Base):
     risk_reason = Column(Text, nullable=True)
     restriction_until = Column(DateTime, nullable=True)
     risk_updated_at = Column(DateTime, nullable=True)
-    last_request_at = Column(DateTime, nullable=True)
+    last_request_at = Column(RequestTime, nullable=True)
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(
@@ -357,7 +480,7 @@ class CrawlerSource(Base):
     daily_budget = Column(Integer)
     budget_day = Column(String(10))
     used = Column(Integer, nullable=False, default=0)
-    last_request_at = Column(DateTime)
+    last_request_at = Column(RequestTime)
     metadata_misses = Column(Integer, nullable=False, default=0)
     version = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
@@ -383,6 +506,9 @@ class CrawlerRequestUsage(Base):
     new_place = Column(Integer, nullable=False, default=0)
     ip_only = Column(Integer, nullable=False, default=0)
     no_gain = Column(Integer, nullable=False, default=0)
+    unmatched = Column(Integer, nullable=False, default=0, server_default='0')
+    parse_errors = Column(Integer, nullable=False, default=0, server_default='0')
+    network_errors = Column(Integer, nullable=False, default=0, server_default='0')
     __table_args__ = (Index("ix_usage_task_run", "task_id", "run_number"),)
 
 

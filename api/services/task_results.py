@@ -49,7 +49,7 @@ def group_identical_posts(query, table, fields):
 
 def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard_id=None, province=None, city=None,
               lead_status=None, deduplicate=False, bird_category=None, bird_review=None, priority_first=False,
-              bird_reward=None):
+              bird_reward=None, source=None):
     model, comments, content_key = RESULT_TABLES[platform]
     comment = kind == "comments"
     table = comments if comment else model
@@ -57,7 +57,25 @@ def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard
         table = r.BilibiliUpDynamic
     internal = lead_state.PRIVATE_FIELDS | {"xsec_token", "bird_input_hash", "bird_checked_ts"}
     fields = [col for col in table.__table__.columns if col.key not in internal]
+    scoped = kind == 'content' and platform in ('xhs', 'dy', 'wb')
+    if scoped:
+        channels = m.ContentSource
+        match = select(channels.channel).where(channels.platform == platform,
+            channels.business_id == getattr(table, content_key)).correlate(table)
+        imported = match.where(channels.channel == 'workbuddy').exists()
+        online = match.where(channels.channel == 'glimmer').exists()
+        fields.append(case((imported & online, 'both'), (imported, 'workbuddy'), else_='glimmer').label('data_source'))
+        fields.append(match.with_only_columns(channels.keywords).where(
+            channels.channel == 'workbuddy').scalar_subquery().label('workbuddy_keywords'))
+        from database.workbuddy import FIRST_IMPORT
+        changes = m.CrawlerContentChange
+        preexisting = select(changes.version).where(
+            changes.platform == platform, changes.result_id == table.id,
+            changes.version == 1, changes.reason == FIRST_IMPORT).correlate(table).exists()
+        fields.append((online & imported & preexisting).label('workbuddy_first'))
     query = select(*fields)
+    if source and scoped:
+        query = query.where({'glimmer': online | ~imported, 'workbuddy': imported, 'both': imported & online}[source])
     if bird_category:
         query = query.where(table.bird_category == bird_category)
     if bird_reward:
@@ -88,6 +106,8 @@ def statement(platform, kind, task_id=None, keyword=None, account_id=None, shard
             for k in ("title", "desc", "content", "content_text", "text", "source_keyword")
             if hasattr(table, k)
         ]
+        if scoped:
+            expressions.append(match.where(channels.keywords.contains(keyword, autoescape=True)).exists())
         if task_id or account_id:
             expressions.append(m.CrawlerTaskShard.target.contains(keyword, autoescape=True))
         if task_id and not comment:

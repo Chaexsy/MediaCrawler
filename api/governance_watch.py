@@ -1,6 +1,7 @@
 """Watch governance even when the scheduler or its database is offline."""
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ async def main():
     repo = get_task_repository()
     last_check = time.monotonic()
     next_alert = 0
+    next_disk_check = 0
     while True:
         try:
             async with asyncio.timeout(16):
@@ -27,6 +29,13 @@ async def main():
             if now - last_check > monitor.STALE.total_seconds() and now >= next_alert:
                 sent = await monitor.notify("连续 120 秒无法读取治理状态，请检查采集数据库连接")
                 next_alert = float("inf") if sent else now + 300
+        if os.getenv('CRAWLER_MEDIA_STAGING_DIR') and time.monotonic() >= next_disk_check:
+            next_disk_check = time.monotonic() + 30
+            try:
+                async with asyncio.timeout(12):
+                    await monitor.check_storage(repo)
+            except Exception as exc:
+                logging.warning('磁盘容量检查异常 %s', type(exc).__name__)
         Path("/tmp/mediacrawler-heartbeat").touch()
         await asyncio.sleep(10)
 

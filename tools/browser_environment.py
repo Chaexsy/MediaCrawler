@@ -7,9 +7,9 @@ from pathlib import Path
 
 import config
 
-ENVIRONMENT_VERSION = "20261213-native-2"
-PLAYWRIGHT_VERSION = "1.65.3"
-CHROMIUM_VERSION = "159.0.8154.6"
+ENVIRONMENT_VERSION = "20261224-native-3"
+PLAYWRIGHT_VERSION = "1.66.1"
+CHROMIUM_VERSION = "161.0.8219.4"
 MANAGED_PLATFORMS = ("xhs", "dy", "wb")
 VIEWPORT = {"width": 1280, "height": 800}
 CONTEXT_OPTIONS = dict(viewport=VIEWPORT, screen=VIEWPORT, device_scale_factor=1,

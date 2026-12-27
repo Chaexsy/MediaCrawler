@@ -37,7 +37,7 @@ from playwright.async_api import (
 )
 
 import config
-from database import task_mapping as managed, lead_state
+from database import task_mapping as managed, lead_state, content_intake
 from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader, MediaType
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
@@ -190,8 +190,9 @@ class WeiboCrawler(AbstractCrawler):
                 utils.logger.info(f"[WeiboCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
 
                 await self.batch_get_notes_comments(note_id_list)
-                await managed.checkpoint("search",page=page,completed_page=page-1,metrics=metrics)
-                if await managed.full("content"):
+                rotation_done = managed.active() and getattr(config, 'ROTATION_FIRST_PAGE_ONLY', False)
+                await managed.checkpoint("search", page=page, completed_page=page-1, metrics=metrics, done=rotation_done)
+                if rotation_done or await managed.full("content"):
                     break
 
     async def save_page(self, cards):
@@ -208,8 +209,10 @@ class WeiboCrawler(AbstractCrawler):
                 managed.count_page("unavailable")
                 continue
             identity = str(post["id"])
-            ids.append(post["id"])
             withdrawn = lead_state.explicit_withdrawal(post)
+            if history and identity in truncated and not withdrawn and await content_intake.skip_detail('wb', identity, post):
+                continue
+            ids.append(post["id"])
             if history and identity in truncated and not withdrawn:
                 if await managed.full("content") or await managed.skip_detail("wb", history, identity):
                     continue
@@ -252,7 +255,8 @@ class WeiboCrawler(AbstractCrawler):
         :return:
         """
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
-        task_list = [self.get_note_info_task(note_id=note_id, semaphore=semaphore) for note_id in config.WEIBO_SPECIFIED_ID_LIST]
+        ids = [key for key in config.WEIBO_SPECIFIED_ID_LIST if not await content_intake.skip_detail('wb', key)]
+        task_list = [self.get_note_info_task(note_id=note_id, semaphore=semaphore) for note_id in ids]
         video_details = await asyncio.gather(*task_list)
         for note_item in video_details:
             if note_item:
@@ -260,7 +264,7 @@ class WeiboCrawler(AbstractCrawler):
                 mblog = note_item.get("mblog")
                 if mblog:
                     await self.download_media(mblog)
-        await self.batch_get_notes_comments(config.WEIBO_SPECIFIED_ID_LIST)
+        await self.batch_get_notes_comments(ids)
 
     async def get_note_info_task(self, note_id: str, semaphore: asyncio.Semaphore) -> Optional[Dict]:
         """
@@ -305,6 +309,8 @@ class WeiboCrawler(AbstractCrawler):
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         task_list: List[Task] = []
         for note_id in note_id_list:
+            if await content_intake.skip_detail('wb', note_id, count=False):
+                continue
             task = asyncio.create_task(self.get_note_comments(note_id, semaphore), name=note_id)
             task_list.append(task)
         await asyncio.gather(*task_list)

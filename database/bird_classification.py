@@ -64,11 +64,56 @@ ADOPTION = re.compile(
     r"转让|出(?:售|一只|两只|手养|自家|一对|特色)|送养|送人|免费送|找(?:个)?(?:新家|新主人|好人家|家长|领养|人领养)|求领养|谁要|有人要|换物|自提|不想养|养不了|没时间养|"
     r"没空养|领养|转这两只|转这两个"
 )
+EVENTS = (FOUND, SEEN, LOST)
 RESOLVED = re.compile(
-    r"(?<![没未不])(?:已(?:经)?(?:成功)?(?:被)?(?:找到(?:了)?(?:原)?(?:主人|失主)|认领|回家|归家|找回|寻回|接回|接走|结案)|(?:原主人|失主|"
-    r"主人).{0,5}(?:接回|领回|带回|接走|领走)|终于回来了|成功找回|联系上(?:了)?(?:原主人|主人|失主)|已经找到了|找回全记录|失而复得|回家成功|已物归原主|已结案|已找到(?!领养|"
-    r"新家|新主人|收养)|接回家了|找回来了|找到了[!。]|联系主人取走|被主人接回)"
+    r"已(?:经)?(?:成功)?(?:被)?(?:(?:原?主人|失主)?(?:认领|领走|接走|接回|领回)|归还|送还|送回原?主人|"
+    r"找到(?:了)?(?:原?主人|失主)|找回|寻回|回家|归家|物归原主|结案)|"
+    r"(?:原?主人|失主)(?:已经|已)?(?:来|过来)?(?:接回|领回|带回|领走|接走|认领)了|"
+    r"(?:找到|联系上)了(?:真正[的地]?主人|原来[的地]?主人|原?主人|失主)|(?:终于|成功)找到(?:原?主人|失主)|找到(?:原?主人|失主)了|已还给(?:了)?原?主人|归还给了原?主人|归还了|"
+    r"(?:给|联系上).{0,6}主人(?:打了个?电话)?[\s,。!]*(?:于是)?[\s,。!]*.{0,8}(?:历险记|旅程|寻主之旅)结束了|"
+    r"(?:成功|终于)(?:找回|寻回)了|找回来了|回家成功|失而复得|物归原主|已找到(?:了)?(?=$|[!。.,\s)】])"
 )
+CONDITIONAL = re.compile(r"如果|要是|希望|但愿|祝|争取|盼|假如|假设|比如|是否|是不是|有没有|若|请问|等到|还没|尚未|没能|并未|未曾|不能|以为|并非|没有|疑似|听说|可能|一旦|早日|想要|尽快|争取|如何|怎样|怎么才能|万一|求助.*能")
+
+
+def resolution_evidence(text):
+    """Only close an event on an affirmative update, never an appeal or a reward condition."""
+    text = re.sub(r'#[^#\s]+#?', ' ', TOPIC.sub(' ', normalized(text)))
+    for match in RESOLVED.finditer(text):
+        prefix = re.split(r'[。!?;\n]', text[:match.start()])[-1][-18:]
+        suffix = text[match.end():].lstrip()
+        if CONDITIONAL.search(prefix) or re.search(r'[没未不别想等若请能]$|不是$|还没能$', prefix):
+            continue
+        if match.group() in ('已领走', '已被领走', '已经领走', '已接走', '已被接走') and re.search(r'领养|送养|新主人', text):
+            continue
+        if re.match(r'(?:的?话|[嘛吗么呢?]|了?[?]|后|时|了?接走|线索|方法|教程|经验|技巧|攻略|案例|新家|领养|新主人|工作|地址|位置|目标|[,。 ]*(?:必有|有|给)?(?:重谢|酬谢|有偿|悬赏|奖励|红包))', suffix):
+            continue
+        if re.search(r'(又|再次|重新|仍然|依然|还没|还在).{0,6}(飞走|走丢|走失|丢了|飞丢|寻找|找主人|认领|找到)', suffix):
+            continue
+        return match.group()
+    return ''
+
+
+def resolved_category(text, category):
+    if category in EVENTS:
+        return category
+    main = TOPIC.sub(' ', text)
+    if category not in (None, UNKNOWN) or not (BIRD.search(main) or species_names(main)):
+        return None
+    if OWNER.search(main):
+        return LOST
+    if PICKUP.search(main) and not NOT_CAUGHT.search(main):
+        return FOUND
+    if SIGHT.search(main):
+        return SEEN
+    return None
+
+
+def commercial_post(main):
+    offer = re.search(r'(?:实价|售价)\s*:?\s*\d+.{0,25}(?:包邮|发顺丰)|定制标本框.{0,15}已售', main)
+    return bool(offer and not re.search(r'走失|捡到|收留|寻主|失主|送养|领养|认领|寻鸟|飞丢|飞走|目击', main))
+
+
 HISTORY = re.compile(
     r"长期收养|被我领养|被.{0,10}收养了|正式收养|养了.{1,4}个多月|已被.{1,10}收养|已找到.{1,12}收养|已(?:经)?(?:被)?(?:领养|收养)|已找到领养|已送养|已转交|决定(?:自己)?养|(?:捡回来|捡到|养|收留|收养|"
     r"带回)(?:了|快|有|差不多|已经|到现在|近|了快|了将近|大概|将近|了差不多|了一个|满|约|了近|了有|快要|了大概){0,3}(?:[一二三四五六七八九十几两半\d]+(?:个?月|年)|"
@@ -145,6 +190,8 @@ class ExampleClassifier:
 
 
 def rules(text, main, species, comment):
+    if commercial_post(main):
+        return OTHER, '明确交易广告'
     if not re.search(r"[\u4e00-\u9fffA-Za-z]", text):
         return (OTHER if comment and text else UNKNOWN), "缺少文字"
     if GAME.search(text) or re.search(r"生命教育|捕猎现场|公开课|找狗团队|养鸟生活bot|自己的小鸟玩具|羽毛花纹像虎斑|捡到.{0,4}(?:小猫|鸟窝|叶子|豆荚)|文创周边|捡鸟屎|捡来的猫|捡垃圾|动物园.{0,12}攻略|鸟类科普|画画教程|绘本故事|连着喂了|绘本|标本制作|幼猫领养|猫咪领养|作文[|《]|涂色画|画准|捡了一沓钱|捡.{0,8}羽毛|教程灵感", main):
@@ -268,7 +315,7 @@ TAG_PATTERNS = {
     "受伤": r"(?<![没未无])受伤|流血|出血|腿伤|骨折", "虚弱": r"虚弱|奄奄一息|没有力气",
     "飞行困难": r"飞不动|无法飞|不会飞|不能飞|飞不起来", "亲人": r"(?<![不没])亲人|不怕人|主动上手",
     "疑似死亡": r"已死|去世|没救回来|去了鸟星|去鸟星了|已死亡|已离世|已经死|埋了|没能救活|没能活下来|葬送了它",
-    "疑似已解决": RESOLVED, "长期收养或转交": HISTORY,
+    "长期收养或转交": HISTORY,
     "需看更新": r"置顶评论|评论区更新|后续在评论",
 }
 
@@ -309,7 +356,7 @@ def reward_evidence(text):
     return "未说明", "未发现明确酬谢承诺"
 
 
-def annotate(row, platform, comment, model, override=None, reward=None):
+def annotate(row, platform, comment, model, override=None, reward=None, *, resolved=None):
     text = source_text(row)
     main = TOPIC.sub(" ", text)
     species = species_names(text)
@@ -318,6 +365,15 @@ def annotate(row, platform, comment, model, override=None, reward=None):
         review = category == UNKNOWN
     else:
         category, method, reason, review = classify(text, comment, model)
+    resolution = resolution_evidence(text) if not comment else ''
+    if resolution and method != '人工复核':
+        if row.get('bird_category') in EVENTS:
+            category = row['bird_category']
+            reward = row.get('bird_reward')
+        elif category == UNKNOWN:
+            category = resolved_category(text, category) or category
+    if resolved is None:
+        resolved = bool(resolution) and category in EVENTS and method != '人工复核'
     tags = [key for key, pattern in TAG_PATTERNS.items() if re.search(pattern, main)]
     if re.search(r"没(?:有)?(?:戴|带)?脚环|无脚环|不带脚环", main):
         tags.append("无脚环")
@@ -349,14 +405,14 @@ def annotate(row, platform, comment, model, override=None, reward=None):
         tags.append("寻找领养")
     if category == SEEN or "需确认是否收留" in reason:
         tags.append("收留未确认")
-    if method != "人工复核" and ("疑似已解决" in tags or "需看更新" in tags or "需确认是否收留" in reason):
+    if method != "人工复核" and ("需看更新" in tags or "需确认是否收留" in reason):
         review = True
     priority = {FOUND: 90, SEEN: 85, LOST: 60, HELP: 40, ADOPT: 15, OTHER: 0, UNKNOWN: 35}[category]
     if category in (FOUND, SEEN) and any(s in PARROTS or s == "鹦鹉" for s in species):
         priority += 5
     if "长期收养或转交" in tags or "历史捡拾记录" in tags:
         priority = min(priority, 30)
-    if "疑似已解决" in tags or "疑似死亡" in tags:
+    if "疑似死亡" in tags:
         priority = min(priority, 10)
     if row.get("withdrawn") or row.get("lead_status") in ("withdrawn", "resolved", "dismissed"):
         priority = 0
@@ -371,12 +427,17 @@ def annotate(row, platform, comment, model, override=None, reward=None):
             if evidence == "酬谢表述有冲突":
                 review = True
         else:
-            evidence = "人工复核"
+            evidence = "人工复核" if method == "人工复核" else "沿用原酬谢类型"
         details["酬谢依据"] = evidence
         if reward == "有偿":
             tags.append("悬赏寻鸟")
     else:
         reward = None
+    if resolved and category in EVENTS:
+        tags.insert(0, '已解决')
+        priority, review = 0, False
+        details['事件状态'] = '已解决'
+        details['解决依据'] = '人工复核' if method == '人工复核' else resolution
     return dict(bird_category=category, bird_reward=reward, bird_method=method, bird_tags="、".join(tags),
                 bird_species="、".join(species)[:255], bird_priority=priority, bird_review=review,
                 bird_revision=REVISION, bird_details=json.dumps(details, ensure_ascii=False),

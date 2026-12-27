@@ -89,7 +89,8 @@ class TaskService:
     def configuration(self, request):
         cfg = request.model_dump(mode="json")
         if "expected_fingerprint" in cfg:
-            for key in ("request_budget", "authorization_until", "comment_per_post", "comment_per_round", "savings_mode", "refresh_budget"):
+            for key in ("request_budget", "authorization_until", "comment_per_post", "comment_per_round", "savings_mode",
+                        "refresh_budget", "schedule_interval_minutes", "request_interval", "exclude_irrelevant", "enable_metadata"):
                 if key not in request.model_fields_set:
                     cfg.pop(key, None)
         cfg.pop("expected_fingerprint", None)
@@ -122,13 +123,20 @@ class TaskService:
     async def scheduler(self):
         await self.repo.ensure_schema()
         from .bird_governance import run_periodically
+        from . import douyin_pc, intake_review
 
-        governance = asyncio.create_task(run_periodically(self.repo))
+        jobs = [asyncio.create_task(run_periodically(self.repo)), asyncio.create_task(intake_review.run(self.repo))]
+        if os.getenv('GLIMMER_WORKBUDDY_PC_DIR'):
+            from .workbuddy_sync import monitor
+            jobs.append(asyncio.create_task(monitor(self.repo)))
+        if douyin_pc.managed('dy'):
+            jobs.append(asyncio.create_task(douyin_pc.monitor(self.repo)))
         try:
             await self.schedule_tasks()
         finally:
-            governance.cancel()
-            await asyncio.gather(governance, return_exceptions=True)
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
 
     async def schedule_tasks(self):
         while True:
@@ -156,6 +164,9 @@ class TaskService:
 
         async with asyncio.TaskGroup() as group:
             group.create_task(deliver_notices(self.repo))
+            if os.getenv('GLIMMER_WORKBUDDY_PC_DIR'):
+                from .workbuddy_sync import consume
+                group.create_task(consume(self.repo))
             await self.collect_shards()
 
     async def collect_shards(self):
@@ -286,6 +297,9 @@ class TaskService:
                 46: ("paused", "MinIO 图片上传或校验失败，请检查存储服务后继续，已保存图片进度"),
                 47: ("paused", "图片下载重试失败，已保存图片进度，请检查网络后继续"),
                 48: ("paused", "账号今日请求额度已用完，北京时间次日零点后可手动继续"),
+                49: ("paused", "抖音本地 PC 通道中断，已保留断点，请检查连接后手动继续"),
+                50: ("paused", "本地代理异常，请检查 Mihomo HTTP 7890"),
+                51: ("paused", "本地 Chromium 环境不可用，请检查浏览器安装和窗口状态"),
                 -15: ("interrupted", "子进程被终止"),
                 -9: ("interrupted", "子进程意外退出"),
             }.get(code, ("failed", "采集失败 " + (diagnostic or f"退出码 {code}")))
@@ -318,6 +332,7 @@ class TaskService:
                 38: "authorization", 39: "business_response", 40: "pagination_stalled",
                 41: "risk_wait", 42: "source_budget", 43: "archive", 44: "transport",
                 45: "media_disk", 46: "media_storage", 47: "media_fetch", 48: "account_budget",
+                49: "douyin_pc", 50: "douyin_pc", 51: "douyin_pc",
             }.get(code, "worker" if message else None)
             await self.repo.finish(token, outcome, message, error_code=error_code, operation=operation)
 

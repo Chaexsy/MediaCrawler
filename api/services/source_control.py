@@ -129,7 +129,7 @@ async def task_block(db, task, *, account_ids=None, check_budget=True, check_ris
     if not ids:
         return "待选账号，请在任务管理中选择账号"
     operations = required_operations(task.platform, task.purpose, task.crawler_type,
-                                     json.loads(task.storage_json), task.schedule_interval_minutes)
+                                     json.loads(task.storage_json), task.schedule_interval_minutes or task.schedule_times_json)
     now = utcnow()
     sources = set()
     for aid in ids:
@@ -161,8 +161,12 @@ async def annotate_tasks(db, items):
         if not item["account_ids"]:
             item["source_block"] = "待选账号，请在任务管理中选择账号"
             continue
+        if item.get('effective_request_interval') and any(
+                accounts[aid].slow_until and accounts[aid].slow_until > now
+                for aid in item['account_ids'] if aid in accounts):
+            item['effective_request_interval'] = max(10, item['effective_request_interval'])
         required = required_operations(item["platform"], item["purpose"], item["crawler_type"],
-                                       item["storage"], item["schedule_interval_minutes"])
+                                       item["storage"], item["schedule_interval_minutes"] or item.get('schedule_times'))
         for aid in item["account_ids"]:
             account = accounts.get(aid)
             sid = account.source_id if account else None
@@ -173,6 +177,10 @@ async def annotate_tasks(db, items):
 
 
 async def pause_task(repo, db, task, reason, *, code="authorization"):
+    from .collection_diagnostics import record_incident
+    from .task_store import uid
+    if not task.control_requested:
+        await record_incident(db, task, 'error', uid(), reason)
     task.control_requested, task.next_run_at = "pause", None
     task.last_error = reason
     task.error_code = "source_budget" if reason.endswith((SOURCE_BUDGET_REASON, ACCOUNT_BUDGET_REASON)) else code
@@ -261,7 +269,7 @@ async def save_source(repo, request, source_id=None):
             report(db, task, "来源授权记录已更新", "source_change", details={
                 "source_id": source.source_id, "version": source.version, "enabled": source.enabled,
                 "reset_metadata": request.reset_metadata})
-            if task.status in ("queued", "running", "awaiting_login") or (task.status == "completed" and task.next_run_at):
+            if task.status in ("queued", "running", "awaiting_login") or task.next_run_at:
                 if reason := await task_block(db, task, check_risk=False):
                     await pause_task(repo, db, task, reason)
         return source_view(source, selected)

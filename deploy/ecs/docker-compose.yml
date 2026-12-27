@@ -1,4 +1,11 @@
 name: birdie-return-home-crawler
+x-media-staging: &media-staging
+  type: bind
+  source: ${MEDIACRAWLER_STAGING_DIR:-/srv/birdieminio/birdie-crawler-staging}
+  target: /app/incoming
+  read_only: true
+  bind:
+    create_host_path: false
 x-runtime: &runtime
   image: birdie-return-home-crawler:${MEDIACRAWLER_RELEASE:?Set MEDIACRAWLER_RELEASE}
   init: true
@@ -15,6 +22,8 @@ x-runtime: &runtime
     MEDIACRAWLER_TASK_QR_DIR: /run/mediacrawler
     MEDIACRAWLER_ACCOUNT_PROFILE_ROOT: /app/browser_data/accounts
     MEDIACRAWLER_HEARTBEAT_TIMEOUT_SECONDS: "30"
+    MEDIACRAWLER_DOUYIN_PC_DIR: /run/douyin-pc
+    GLIMMER_WORKBUDDY_PC_DIR: /run/workbuddy-pc
   networks: [default, birdie-internal]
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -57,14 +66,19 @@ services:
     env_file:
       - ${MEDIACRAWLER_STATE_DIR}/mysql.env
       - ${MEDIACRAWLER_STATE_DIR}/sessions.env
+      - ${MEDIACRAWLER_STATE_DIR}/media-read.env
       - path: ${MEDIACRAWLER_STATE_DIR}/governance-model.env
         required: false
     environment:
       <<: *environment
       MEDIACRAWLER_TASK_ROLE: scheduler
+      CRAWLER_MEDIA_STAGING_DIR: /app/incoming
       BIRD_MODEL_REQUIRED: "true"
     command: ["python", "-m", "api.scheduler"]
     volumes:
+      - *media-staging
+      - ${MEDIACRAWLER_STATE_DIR}/workbuddy-pc:/run/workbuddy-pc:ro
+      - ${MEDIACRAWLER_STATE_DIR}/douyin-pc:/run/douyin-pc:ro
       - qr:/run/mediacrawler
       - ${MEDIACRAWLER_STATE_DIR}/data:/app/data
     mem_limit: 512m
@@ -75,6 +89,11 @@ services:
       - ${MEDIACRAWLER_STATE_DIR}/mysql.env
       - path: ${MEDIACRAWLER_STATE_DIR}/verification.env
         required: false
+    environment:
+      <<: *environment
+      CRAWLER_MEDIA_STAGING_DIR: /app/incoming
+    volumes:
+      - *media-staging
     command: ["python", "-m", "api.governance_watch"]
     mem_limit: 384m
     healthcheck: *heartbeat
@@ -89,10 +108,15 @@ services:
     environment:
       <<: *environment
       MEDIACRAWLER_TASK_ROLE: worker
+      CRAWLER_MEDIA_STAGING_DIR: /app/incoming
     command: ["xvfb-run", "-a", "--server-args=-screen 0 1280x800x24 -nolisten tcp", "python", "-m", "api.worker"]
     deploy:
       replicas: 2
     volumes:
+      - ${MEDIACRAWLER_STATE_DIR}/workbuddy-pc:/run/workbuddy-pc:ro
+      - <<: *media-staging
+        read_only: false
+      - ${MEDIACRAWLER_STATE_DIR}/douyin-pc:/run/douyin-pc:ro
       - ${MEDIACRAWLER_STATE_DIR}/browser_data:/app/browser_data
       - ${MEDIACRAWLER_STATE_DIR}/data:/app/data
       - qr:/run/mediacrawler

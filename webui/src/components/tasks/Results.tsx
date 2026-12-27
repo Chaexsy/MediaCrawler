@@ -20,6 +20,7 @@ import { Modal } from './Modal'
 import { DeleteRecords } from './DeleteRecords'
 import { RecordImages } from './RecordImages'
 import { RawResponses } from './RawResponses'
+import { RecordSources } from './Workbuddy'
 
 interface ResultsPage {
   items: Record<string, unknown>[]
@@ -74,6 +75,10 @@ const fieldLabels: Record<string, string> = {
   tag_list: '标签',
   image_list: '图片列表',
   image_object_keys: 'MinIO 图片 Key',
+  video_object_key: 'MinIO 视频 Key',
+  data_source: '数据来源',
+  workbuddy_keywords: 'Workbuddy 命中关键词',
+  workbuddy_first: '任务收录前已由 Workbuddy 入库',
   video_preview_key: 'MinIO 视频预览图 Key',
   video_preview_source: '视频预览图来源',
   media_status: '图片存储状态',
@@ -89,13 +94,14 @@ const fieldLabels: Record<string, string> = {
   sub_comment_count: '子评论数',
 }
 const regionSources: Record<string, string> = {
+  workbuddy: 'Workbuddy 地点',
   app_location: 'App 地点（人工核对）',
   place: '平台地点',
   content: '内容文本提及',
   ip_location: 'IP 属地',
 }
 const leadStates: Record<string, string> = {
-  pending: '待核实', review: '疑似已认领', verified: '已核实有效', resolved: '已解决', dismissed: '已排除', withdrawn: '已撤回',
+  pending: '待核实', review: '待复核', verified: '已核实有效', resolved: '已解决', dismissed: '已排除', withdrawn: '已撤回',
 }
 const categories = ['丢失寻鸟', '捡拾收留', '现场目击', '一般求助', '普通送养', '其他无关', '无法判断']
 
@@ -200,6 +206,9 @@ function LeadReview({ platform, row, update }: {
 }
 
 function displayValue(key: string, value: unknown) {
+  if (key === 'data_source') return value === 'both' ? 'Glimmer、Workbuddy' : value === 'workbuddy' ? 'Workbuddy' : 'Glimmer'
+  if (key === 'workbuddy_keywords' && value) return JSON.parse(String(value)).join('、') || '—'
+  if (key === 'workbuddy_first') return value ? '是' : '否'
   if (key === 'lead_status') return leadStates[String(value)] || String(value)
   if (key === 'withdrawn') return value ? '是' : '否'
   if (['province', 'city', 'region_source'].includes(key) && !value) return '未识别'
@@ -210,7 +219,7 @@ function displayValue(key: string, value: unknown) {
     return Object.entries(details).map(([label, item]) => `${label} · ${Array.isArray(item) ? item.join('、') : item}`).join('　')
   }
   if (key === 'image_object_keys' && Array.isArray(value)) return value.join('、') || '—'
-  if (key === 'video_preview_source') return value === 'first_frame' ? '平台首帧' : '静态封面'
+  if (key === 'video_preview_source') return value === 'first_frame' ? '视频首帧' : '静态封面'
   if (key === 'media_status') {
     const states: Record<string, string> = { ready: '已保存', pending: '待保存', partial: '已部分保存', missing: '缺少可用图片', failed: '上传失败', expired: '授权已变化', none: '无图片' }
     return states[String(value)] ?? String(value)
@@ -253,6 +262,7 @@ export function Results({
   const [province, setProvince] = useState('')
   const [city, setCity] = useState('')
   const [leadStatus, setLeadStatus] = useState('')
+  const [source, setSource] = useState('')
   const [category, setCategory] = useState('')
   const [reward, setReward] = useState('')
   const [reviewOnly, setReviewOnly] = useState(false)
@@ -301,6 +311,7 @@ export function Results({
     refetchInterval: 5000,
   })
   const params = new URLSearchParams({ kind, platform })
+  if (hasLeads && source) params.set('source', source)
   if (category) params.set('bird_category', category)
   if (category === '丢失寻鸟' && reward) params.set('bird_reward', reward)
   if (reviewOnly) params.set('bird_review', 'true')
@@ -394,6 +405,19 @@ export function Results({
             ))}
           </select>
         </label>
+        {hasLeads && <label>数据来源
+          <select value={source} onChange={e => {
+            setSource(e.target.value)
+            setOffset(0)
+            setProvince('')
+            setCity('')
+          }}>
+            <option value="">全部来源</option>
+            <option value="glimmer">Glimmer 在线采集</option>
+            <option value="workbuddy">Workbuddy 本地导入</option>
+            <option value="both">多来源共同发现</option>
+          </select>
+        </label>}
         <label>
           任务
           <select
@@ -683,6 +707,8 @@ export function Results({
                   )}
                   <td>{displayValue(timeKey, row[timeKey])}</td>
                   <td>
+                    {hasLeads && <strong className="cell-secondary">{displayValue('data_source', row.data_source)}</strong>}
+                    {!!row.workbuddy_first && <small className="cell-secondary">全库已有 · Workbuddy 首次收录</small>}
                     {String(
                       row.source_keyword || row.note_id || row.aweme_id || '—',
                     )}
@@ -746,6 +772,7 @@ export function Results({
         <Modal title="数据详情" wide onClose={() => setPreview(undefined)}>
           <CategoryReview platform={platform} kind={kind} row={preview} update={setPreview} />
           {hasLeads && <LeadReview platform={platform} row={preview} update={setPreview} />}
+          {hasLeads && !preview.withdrawn && <RecordSources platform={platform} id={Number(preview.id)} video={!!preview.video_object_key} />}
           <div className="record-region" aria-label="地区标记">
             <div><small>省份</small><strong>{displayValue('province', preview.province)}</strong></div>
             <div><small>城市</small><strong>{preview.region_source === 'ip_location' && !preview.city ? '属地仅到省级' : displayValue('city', preview.city)}</strong></div>

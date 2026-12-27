@@ -1,0 +1,12 @@
+[Unit]
+Description=Birdie hourly resource snapshot and incident notifications
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/birdie-return-home-crawler/shared/verification.env
+ExecStart=/usr/bin/python3 -B %h/.local/state/birdie-ops/current/agent.py hourly
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=yes

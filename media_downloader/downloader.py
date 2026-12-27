@@ -443,7 +443,10 @@ class MediaDownloader:
                 if images_only and not image_url(self.platform, str(request.url)):
                     raise MediaFatalError("无效的图片地址")
                 await self.request_guard.before_request(self.platform, "media")
-                response = await client.send(request, stream=True, follow_redirects=False)
+                if self.platform == 'dy' and getattr(self.request_guard, 'pc', None):
+                    response = await self.request_guard.pc.image(request)
+                else:
+                    response = await client.send(request, stream=True, follow_redirects=False)
                 try:
                     await self.request_guard.check_auxiliary_status(response.status_code, response.headers)
                     if response.next_request is None:

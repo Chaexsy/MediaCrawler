@@ -13,7 +13,7 @@ from playwright.async_api import Error as PlaywrightError
 from sqlalchemy import select, update
 import config
 from database import task_mapping as ctx, task_models as m, raw_archive, lead_state
-from api.services.task_store import get_task_repository, report, utcnow
+from api.services.task_store import effective_interval, get_task_repository, report, utcnow
 from api.services.task_errors import current_operation
 from api.services import account_risk, source_control
 from tools.platform_errors import (
@@ -168,7 +168,8 @@ class RequestGuard:
             raise ctx.BoundaryExit("authorization")
         if source_control.exhausted(source, now):
             raise ctx.BoundaryExit("source_budget")
-        if purpose == "metadata" and source.metadata_misses >= source_control.METADATA_MISS_LIMIT:
+        if purpose == "metadata" and (not settings.get('enable_metadata', True) or
+                                      source.metadata_misses >= source_control.METADATA_MISS_LIMIT):
             raise ctx.BoundaryExit("authorization")
         if await db.scalar(select(m.CrawlerAccount.account_id).where(
                 m.CrawlerAccount.source_id == source.source_id,
@@ -188,7 +189,7 @@ class RequestGuard:
                 account, source, now, event = await self._admit(db, task, shard, platform, purpose)
                 if source is None:
                     return
-                interval = max(interval, json.loads(task.storage_json).get("request_interval", 5))
+                interval = effective_interval(json.loads(task.storage_json))
                 if account.slow_until and account.slow_until > utcnow():
                     interval = max(interval, 10.0)
                 previous = max(filter(None, (account.last_request_at, source.last_request_at)), default=None)
@@ -201,7 +202,7 @@ class RequestGuard:
                             raise lead_state.RefreshExhausted()
                         task.refresh_used += 1
                         category = "refresh"
-                    account.last_request_at = source.last_request_at = request_timestamp()
+                    account.last_request_at = source.last_request_at = utcnow()
                     task.requests_used += 1
                     for policy in (account, source):
                         policy.used = source_control.used_today(policy, now) + 1
@@ -321,8 +322,11 @@ class RequestGuard:
         for attempt in range(attempts):
             await self.before_request(platform, purpose)
             try:
-                async with client_factory(proxy=owner.proxy, trust_env=False) as client:
-                    response = await client.request(method, url, timeout=owner.timeout, **kwargs)
+                if platform == 'dy' and vars(owner).get('pc'):
+                    response = await owner.pc.read(method, url, kwargs.get('params', {}))
+                else:
+                    async with client_factory(proxy=owner.proxy, trust_env=False) as client:
+                        response = await client.request(method, url, timeout=owner.timeout, **kwargs)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
                 if attempt == attempts - 1:
                     raise
@@ -432,6 +436,7 @@ async def guarded_navigation(page, url, platform, **kwargs):
 
 async def human_review(client, operation, event_id, *, target_url=None, message=None):
     from api.services.browser_verification import BrowserVerification
+    pc = vars(client).get('pc')
     async with ctx.ownership() as (_, _, shard):
         account_id = shard.account_id
     pending = await ctx.progress("verification")
@@ -444,7 +449,8 @@ async def human_review(client, operation, event_id, *, target_url=None, message=
     async def check():
         token = account_risk.reviewing_request.set(event_id)
         try:
-            await client.update_cookies(client.playwright_page.context)
+            if not pc:
+                await client.update_cookies(client.playwright_page.context)
             result = await operation()
             if not confirmed_response(result):
                 raise ValueError("原请求未返回可确认的业务结果")
@@ -454,7 +460,8 @@ async def human_review(client, operation, event_id, *, target_url=None, message=
         finally:
             account_risk.reviewing_request.reset(token)
 
-    return await BrowserVerification(client.playwright_page, check).run(target_url, message)
+    panel = BrowserVerification(None, check, pc=pc) if pc else BrowserVerification(client.playwright_page, check)
+    return await panel.run(target_url, message)
 
 
 async def verification_succeeded():

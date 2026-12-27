@@ -17,6 +17,7 @@ from sqlalchemy import select
 import httpx
 from tools.platform_errors import PlatformAccessError
 from tools.browser_environment import VIEWPORT
+from douyin_pc.protocol import PCError
 from tools.request_guard import confirmed_response, manual_confirmation
 
 from api.services.task_store import get_task_repository, report, utcnow
@@ -93,6 +94,10 @@ async def verification_state(phase, *, session_id=None, message=None, **details)
         task.checkpoint_version += 1
         shard.last_progress_at = utcnow()
         row.version, row.payload_json = task.checkpoint_version, json.dumps(state, ensure_ascii=False)
+        if phase in LIVE_PHASES and state.get('event_id'):
+            from .collection_diagnostics import record_incident
+            await record_incident(db, task, 'verification', state.get('risk_event_id') or state['event_id'],
+                                  '平台安全验证')
         shard.status = "awaiting_login" if phase in LIVE_PHASES else "running"
         await get_task_repository().aggregate(db, task)
         task.last_error = shard.last_error = message if phase in ("ready", "awaiting_human", "awaiting_access", "closed", "expired", "cooling_down") else None
@@ -231,7 +236,8 @@ class DragFrames:
 
 
 class BrowserVerification:
-    def __init__(self, page, check_access, *, timeout=SESSION_SECONDS, solver=None, auto_enabled=False, operation="采集请求"):
+    def __init__(self, page, check_access, *, timeout=SESSION_SECONDS, solver=None, auto_enabled=False, operation="采集请求", pc=None):
+        self.pc = pc
         self.page, self.check_access, self.timeout = page, check_access, timeout
         self.session_id = str(uuid4())
         self.controller = None
@@ -278,6 +284,12 @@ class BrowserVerification:
         await self.release_mouse()
 
     async def release_mouse(self):
+        if self.pc:
+            if self.pressed:
+                self.pressed = False
+                with suppress(PCError):
+                    await self.pc.request('release', session=self.session_id)
+            return
         try:
             if self.pressed:
                 await self.page.mouse.up()
@@ -359,6 +371,12 @@ class BrowserVerification:
             self.control_version += 1
             return {"accepted": True}
         if command.action == "frame":
+            if self.pc:
+                result = await self.pc.frame_channel.call('frame', session=self.session_id, command=command.model_dump(mode='json'))
+                self.require_controller(command)
+                if not result.get('image'):
+                    raise ValueError('当前未显示验证题面，请检查并继续')
+                return result
             latest = await self.drag_frames.next_image()
             self.require_controller(command)
             if latest:
@@ -387,6 +405,11 @@ class BrowserVerification:
             return {"accepted": True}
         if self.phase in ("auto_solving", "checking"):
             return {"accepted": False, "message": "系统正在处理，请先人工接管"}
+        if self.pc and command.action in ('pointer', 'wheel', 'key', 'text'):
+            result = await self.pc.request('control', session=self.session_id, command=command.model_dump(mode='json'))
+            if command.action == 'pointer' and command.event != 'move':
+                self.pressed = command.event == 'down' and result.get('accepted', False)
+            return result
         if command.action == "pointer":
             await self.page.mouse.move(command.x, command.y)
             if command.event == "down" and not self.pressed:
@@ -416,6 +439,10 @@ class BrowserVerification:
         try:
             guard = RequestGuard()
             await guard.before_request(purpose="verification")
+            if self.pc:
+                response = await self.pc.request('refresh', session=self.session_id)
+                await guard.check_auxiliary_status(response['status'], response['headers'])
+                return
             if target_url:
                 response = await self.page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
             else:
@@ -446,6 +473,8 @@ class BrowserVerification:
                 raise AuthenticationError("Login required", status_code=401)
             if not confirmed_response(result):
                 raise ValueError("无法确认原请求成功")
+        except PCError:
+            raise
         except VerificationRequiredError:
             if self.solver and await self.solver.signature() == "absent":
                 await self.state("awaiting_access", "采集接口仍受限，请核对账号状态，处理后点击检查并继续", last_result="challenge_not_visible")
@@ -504,8 +533,12 @@ class BrowserVerification:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             async with asyncio.timeout((self.manual_deadline - utcnow()).total_seconds()):
-                await self.page.set_viewport_size(VIEWPORT)
-                if target_url:
+                if self.pc:
+                    remote = await self.pc.request('review_start', session=self.session_id,
+                                                   seconds=(self.manual_deadline - utcnow()).total_seconds())
+                else:
+                    await self.page.set_viewport_size(VIEWPORT)
+                if target_url and not self.pc:
                     await self.navigate(target_url)
         except TimeoutError:
             await self.state("expired", "准备验证窗口已超时，任务已暂停并保留断点",
@@ -519,7 +552,9 @@ class BrowserVerification:
         os.chmod(path, 0o600)
         notice = None
         try:
-            visible = await self.challenge_visible()
+            if self.pc:
+                await self.pc.start_frames()
+            visible = remote['visible'] if self.pc else await self.challenge_visible()
             initial_phase = "awaiting_human" if visible else "awaiting_access"
             await self.state(initial_phase,
                 message or "请在当前浏览器完成验证，未显示题面时请核对账号通知后检查原请求",
@@ -532,6 +567,8 @@ class BrowserVerification:
             started = time.monotonic()
             while not self.finished.is_set():
                 await ctx.boundary()
+                if self.pc and (self.pc.channel.failed or self.pc.channel.ws.close_code is not None):
+                    raise PCError()
                 if self.work and self.work.done():
                     await self.work
                     self.work = None
@@ -566,6 +603,10 @@ class BrowserVerification:
                 notice.cancel()
                 await asyncio.gather(notice, return_exceptions=True)
             await self.cancel_work()
+            if self.pc:
+                await self.pc.close_frames()
+                with suppress(PCError):
+                    await self.pc.request('review_stop', session=self.session_id)
             server.close()
             await server.wait_closed()
             handlers = list(self.handlers)

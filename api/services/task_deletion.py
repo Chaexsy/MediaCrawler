@@ -60,7 +60,15 @@ async def remove(repo, tid, *, delete_task=False, delete_results=True):
                             .exists()
                         )
                         if task.platform in ("xhs", "dy", "wb"):
+                            source = m.ContentSource
+                            query = query.where(~select(source.business_id).where(
+                                source.platform == task.platform, source.business_id == getattr(content, key),
+                                source.channel == 'workbuddy').exists())
                             owned = select(content.id).where(query.whereclause)
+                            removed = list(await db.scalars(select(getattr(content, key)).where(query.whereclause)))
+                            if removed:
+                                await db.execute(delete(source).where(source.platform == task.platform,
+                                    source.channel == 'glimmer', source.business_id.in_(removed)))
                             await db.execute(delete(m.CrawlerContentChange).where(
                                 m.CrawlerContentChange.platform == task.platform,
                                 m.CrawlerContentChange.result_id.in_(owned),
@@ -70,6 +78,7 @@ async def remove(repo, tid, *, delete_task=False, delete_results=True):
         # Outbox is committed together with the database changes. A restart retries cleanup.
         if not await db.get(m.CrawlerArtifactCleanup, tid):
             db.add(m.CrawlerArtifactCleanup(task_id=tid, cleanup_id=str(uuid4())))
+        await db.execute(delete(m.CrawlerIntakeReview).where(m.CrawlerIntakeReview.task_id == tid))
         if delete_task:
             # Explicit dependent deletes also work on SQLite connections without FK pragmas.
             for model in (

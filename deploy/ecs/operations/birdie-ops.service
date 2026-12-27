@@ -1,0 +1,12 @@
+[Unit]
+Description=Birdie production metrics socket
+
+[Service]
+ExecStart=/usr/bin/python3 -B %h/.local/state/birdie-ops/current/agent.py serve
+UMask=0077
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

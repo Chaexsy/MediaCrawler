@@ -22,7 +22,7 @@ dependencies = [
     "pandas==2.2.3",
     "parsel==1.9.1",
     "pillow>=12.2.0",
-    "playwright==1.65.3",
+    "playwright==1.66.1",
     "pydantic>=2.13.4",
     "pyexecjs==1.5.1",
     "pyhumps>=3.8.0",

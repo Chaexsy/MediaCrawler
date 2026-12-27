@@ -17,6 +17,7 @@ from .verification_notice import BEIJING, send_dingtalk
 # These messages are suitable for a group chat. The original exception or platform
 # payload, account identifiers and signed links must never be forwarded here.
 ALERTS = {
+    "douyin_pc": ("抖音本地 PC 通道异常", "请在工作台核对本地 PC、Mihomo 和浏览器状态，恢复后手动继续。"),
     "business_response": ("平台业务响应异常", "在工作台核对该页响应，确认后点「重试」。"),
     "login_expired": ("登录失效", "请在工作台重新扫码登录，并核对账号风险记录。"),
     "login_timeout": ("扫码登录超时", "请在工作台重新扫码并在手机上确认。"),
@@ -26,7 +27,7 @@ ALERTS = {
     "access_check": ("平台访问受限", "请核对平台通知和账号风险记录。"),
     "media_storage": ("MinIO 图片上传或校验失败", "请检查存储服务，恢复后点「继续」。"),
     "media_fetch": ("图片下载重试失败", "请检查网络，恢复后点「继续」。"),
-    "media_disk": ("图片存储空间不足", "请清理 ECS 磁盘空间后点「继续」。"),
+    "media_disk": ("媒体中转盘告警", "请检查媒体数据盘的挂载和可用空间，恢复后点「继续」。"),
     "archive": ("原始响应归档失败", "请检查存储后点「重试」。"),
     "transport": ("网络或平台服务请求失败", "请检查网络和平台状态后点「重试」。"),
     "pagination_stalled": ("分页未推进或内容重复", "请核对分页结果后继续。"),

@@ -122,6 +122,26 @@ curl -fsS http://127.0.0.1:8790/api/health
 python3 source/deploy/ecs/verify_webui.py source/api/webui http://127.0.0.1:8790
 ```
 
+### 历史版本与备份归档
+
+ECS 上的 `brand` 用户每天北京时间 03:25 运行 `archive_history.py run`，处理鸟宝回家 API 和采集服务的 `releases`、`backups`。各系统保留按修改时间排序的最近三个版本、当前版本及其直接回滚目标、容器引用的版本、一小时内变动的发布目录、近七天备份和保留版本明确引用的备份。`backups/raw-store` 持续保存在原位。脚本先核对数据盘 UUID，写入后逐项比对原件并复算 SHA-256，再取得两套发布锁复查引用和文件变化。
+
+每个批次在 `/srv/birdieminio/birdie-release-archive/` 下独立保存。系统盘的 `/home/brand/.local/state/birdie-archive/` 保存同批次的台账和运行日志。`inventory.csv` 可按版本名或原路径检索，`inventory.json` 记录归档项和保留项，`complete.json` 记录释放前后的磁盘余量。查找版本关联的备份时，用备份原路径检索所有批次，备份和版本可能在不同日期归档。
+
+下面以首批的一个 API 版本为例，先校验整批归档，再解包到独立目录。恢复到生产前，核对同批次的数据库、浏览器资料及原始响应清单，按台账恢复到空闲的原路径，然后沿用发布回滚流程。原 `.sha256` 文件可能记录绝对路径，在隔离目录校验时应将其中的摘要与恢复副本比较。
+
+```bash
+set -eu
+umask 077
+state=/home/brand/.local/state/birdie-archive
+batch=20261227T205338
+python3 "$state/archive_history.py" verify "$batch"
+restore_dir=$(mktemp -d)
+tar --acls --xattrs -xpf "/srv/birdieminio/birdie-release-archive/$batch/api/releases/20261220-ops-governance-tags-01.tar" -C "$restore_dir"
+```
+
+`python3 "$state/archive_history.py" plan` 可查看候选数和保留名单。手动分步执行时，`stage` 只写归档，`finish <批次号>` 校验后释放系统盘空间。若运行中断且批次下出现 `pending/`，先根据 `inventory.json` 对照原路径、暂存目录与归档，处理完暂存项再运行新批次。
+
 ## 本地二次开发
 
 在仓库根目录运行 `uv sync --frozen`，按照项目 README 安装 Playwright 浏览器。运行 `uv run python -m uvicorn api.main:app --host 127.0.0.1 --port 8080` 启动 SQLite 开发环境及内嵌单 Worker。前端在 `webui` 下运行 `npm ci` 和 `npm run dev`，本地 Vite 同时代理 API 和任务 WebSocket。`npm run build` 生成 API 提供的静态资源。保存 Cookie 或代理地址时，通过环境变量 `MEDIACRAWLER_SESSION_KEY` 注入可持续复用的 Fernet 密钥。

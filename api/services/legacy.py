@@ -43,7 +43,7 @@ class LegacyCrawler:
             content_limit=request.max_notes_count or config.CRAWLER_MAX_NOTES_COUNT,
             comment_limit=request.max_comments_count or config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES,
             recovery_policy="auto" if platform in PLATFORMS else "manual",
-            request_interval=config.CRAWLER_MAX_SLEEP_SEC,
+            request_interval=max(5, config.CRAWLER_MAX_SLEEP_SEC),
             **request.model_dump(
                 mode="json",
                 include={

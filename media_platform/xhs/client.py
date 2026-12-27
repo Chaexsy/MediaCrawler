@@ -511,13 +511,14 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         result = await self._recover_request(
             original_request, "GET", f"{self._domain}/discovery/item/{note_id}", {}
         )
+        self.last_metadata_failure = result.pop('_failure', None)
         self.last_metadata_matched = result.pop("_matched_note", False)
         return result
 
     async def _get_share_metadata_once(self, note_id: str, source: str, token: str) -> Dict:
         """Read the mobile share representation using the current first-party session."""
         if self._domain != "https://www.xiaohongshu.com" or not re.fullmatch(r"[0-9a-f]{24}", note_id):
-            return {}
+            return {'_failure': 'skipped'}
         await self.request_guard.before_request("xhs", "metadata")
         params = {k: v for k, v in (("xsec_source", source), ("xsec_token", token)) if v}
         try:
@@ -529,20 +530,22 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
                 timeout=min(self.timeout, 12) * 1000,
             )
         except PlaywrightError:
-            return {}
+            return {'_failure': 'network'}
         try:
             await self.request_guard.archive_response(
                 raw_archive.capture_playwright("xhs", "GET", f"{self._domain}/discovery/item/{note_id}", response),
                 response.status, response.headers,
             )
             self._check_access_status(response.status, response.headers)
-            if response.status != 200 or "text/html" not in response.headers.get("content-type", "").lower():
-                return {}
+            if response.status != 200:
+                return {'_failure': 'network'}
             text = await response.text()
             self.check_verification_html(text)
-            return extract_share_metadata(note_id, text, include_match=True)
+            if "text/html" not in response.headers.get("content-type", "").lower():
+                return {'_failure': 'parse'}
+            return extract_share_metadata(note_id, text, include_match=True) or {'_failure': 'parse'}
         except PlaywrightError:
-            return {}
+            return {'_failure': 'network'}
         finally:
             await response.dispose()
 

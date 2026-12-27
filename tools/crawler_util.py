@@ -40,7 +40,6 @@ from PIL import Image, ImageDraw, ImageShow
 from playwright.async_api import BrowserContext, Cookie, Page
 
 from . import utils
-from .httpx_util import make_async_client
 
 
 async def find_login_qrcode(page: Page, selector: str, *, timeout: int = 30000) -> str:
@@ -52,23 +51,11 @@ async def find_login_qrcode(page: Page, selector: str, *, timeout: int = 30000) 
             timeout=timeout,
         )
         login_qrcode_img = await elements.get_attribute("src")  # type: ignore
-        if not login_qrcode_img:
-            source = await elements.get_property("src")  # type: ignore
-            login_qrcode_img = await source.json_value() if source else None
-        if not login_qrcode_img:
-            # Some platform versions render the QR image from a blob URL. A
-            # screenshot keeps the login path independent of that URL format.
-            image_data = await elements.screenshot()  # type: ignore
-            return base64.b64encode(image_data).decode("utf-8")
-        if "http://" in login_qrcode_img or "https://" in login_qrcode_img:
-            async with make_async_client(follow_redirects=True) as client:
-                resp = await client.get(login_qrcode_img, headers={"User-Agent": get_user_agent()})
-                if resp.status_code == 200:
-                    image_data = resp.content
-                    base64_image = base64.b64encode(image_data).decode('utf-8')
-                    return base64_image
-                return ""
-        return login_qrcode_img
+        if login_qrcode_img and login_qrcode_img.startswith('data:image/'):
+            return login_qrcode_img
+        # The page already loaded this image through its own network and session.
+        image_data = await elements.screenshot(timeout=timeout)
+        return base64.b64encode(image_data).decode('ascii')
 
     except Exception as e:
         utils.logger.warning("[find_login_qrcode] unable to read QR image: %s", type(e).__name__)

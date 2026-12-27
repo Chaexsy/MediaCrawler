@@ -22,8 +22,24 @@ def account_view(account, source):
     return {
         **public(account, {"encrypted_cookies", "operations_json", "cleanup_qr_json", "cleanup_id", "cleanup_until"}),
         "available_operations": available,
+        "metadata_misses": source.metadata_misses if source else 0,
+        "metadata_paused": bool(source and source.metadata_misses >= source_control.METADATA_MISS_LIMIT),
+        "metadata_shared": bool(source and not source.is_personal),
         "operations": [op for op in available if source_control.permits(account, op)],
     }
+
+
+async def reset_metadata(repo, account_id):
+    async with repo.write() as db:
+        account = await db.get(m.CrawlerAccount, account_id)
+        if not account or account.deleted_at:
+            raise KeyError(account_id)
+        source = await db.get(m.CrawlerSource, account.source_id) if account.source_id else None
+        if not source or account.platform != 'xhs' or source.platform != 'xhs' or account.cleanup_action:
+            raise ValueError('当前账号无法复核地点补查')
+        if source.metadata_misses >= source_control.METADATA_MISS_LIMIT:
+            source.metadata_misses = 0
+        return account_view(account, source)
 
 
 async def inventory(repo, platform, deleted):
@@ -111,6 +127,7 @@ async def detach(db, task, aid):
         task.status, task.control_requested = "archived", "stop"
         return
     task.status, task.control_requested, task.next_run_at = "paused", "pause", None
+    task.schedule_planned_at = None
     if not ids and not json.loads(task.risk_event_ids_json):
         task.error_code, task.last_error = "account_missing", "待选账号"
     report(db, task, "已解除账号绑定，任务保持暂停", "account_detached")
@@ -165,6 +182,8 @@ def remove_local_files(directory, tokens):
 
 async def process_cleanup(repo):
     """Claim one ready cleanup. An expired claim can be resumed after a worker crash."""
+    from . import douyin_pc
+    from douyin_pc.protocol import PCError, connect
     model = m.CrawlerAccount
     eligible = (model.cleanup_action.is_not(None), model.cleanup_error.is_(None),
                 (model.cleanup_until.is_(None) | (model.cleanup_until <= utcnow())))
@@ -173,6 +192,9 @@ async def process_cleanup(repo):
             return False
     async with repo.write() as db:
         for account in await db.scalars(select(model).where(*eligible).order_by(model.account_id)):
+            remote = douyin_pc.managed(account.platform)
+            if remote and not (await douyin_pc.status(db))['online']:
+                continue
             tids = [t.task_id for t in await bound_tasks(db, account)]
             if await db.scalar(select(m.CrawlerTaskShard.shard_id).where(
                 m.CrawlerTaskShard.lease_token.is_not(None),
@@ -197,14 +219,25 @@ async def process_cleanup(repo):
         else:
             return False
     error = None
+    retry = False
     try:
+        if remote:
+            async with connect() as channel:
+                result = await channel.call('cleanup', account_id=aid, generation=generation)
+                if not result.get('cleaned'):
+                    raise PCError('cleanup')
         await asyncio.to_thread(remove_local_files, directory, tokens)
+    except PCError as exc:
+        retry = exc.code in ('busy', 'offline', 'connecting')
+        error = str(exc)
     except (OSError, ValueError):
         error = "本地登录数据清理失败，请检查文件权限后重试"
     async with repo.write() as db:
         account = await db.get(model, aid)
         if account and account.cleanup_id == generation:
-            account.cleanup_until = None
+            account.cleanup_until = utcnow() + timedelta(seconds=10) if retry else None
+            if retry:
+                return True
             if error:
                 account.cleanup_error = error
             else:

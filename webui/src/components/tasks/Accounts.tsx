@@ -7,10 +7,12 @@ import { AccountSession } from './AccountSession'
 import { Modal } from './Modal'
 import { errorText } from './TaskForm'
 
+import { DouyinPC, useDouyinPC } from './DouyinPC'
+
 const statuses: Record<string, string> = {
   verified: '已登录', logged_out: '未登录', expired: '登录失效', awaiting_login: '等待扫码', cleaning: '清理中', failed: '清理失败',
 }
-const actions = { logout: '登出', delete: '移入回收站', restore: '恢复账号', purge: '彻底删除', empty: '清空回收站' }
+const actions = { logout: '登出', delete: '移入回收站', restore: '恢复账号', purge: '彻底删除', empty: '清空回收站', metadataReset: '恢复地点补查' }
 type Action = keyof typeof actions
 type Choice = { action: Action; account?: AccountRecord }
 
@@ -119,6 +121,7 @@ function Confirmation({ choice, pending, error, submit, close }: {
   const affected = (latest.data?.bound_tasks ?? []).filter(t => action === 'delete' || t.scheduled ||
     ['running', 'queued', 'awaiting_login', 'pausing', 'stopping'].includes(t.status))
   const descriptions = {
+    metadataReset: `复核完成后，将清零${account?.metadata_shared ? '此共享来源下所有账号' : '此账号'}的连续未新增地点次数。已开启补查的任务将在下次符合条件时补查。`,
     logout: '退出 Glimmer 并清理本地登录数据。手机端可继续使用，任务保留绑定，重新登录后可手动继续。',
     delete: '清理本地登录数据，解除任务绑定。回收站可恢复账号配置，恢复后需重新扫码并绑定任务。',
     restore: '仅恢复账号配置，请重新扫码登录并手动绑定任务。',
@@ -147,6 +150,7 @@ function Confirmation({ choice, pending, error, submit, close }: {
 }
 
 export function Accounts({ accounts, caps }: { accounts: AccountRecord[]; caps: Capability[] }) {
+  const pc = useDouyinPC()
   const client = useQueryClient()
   const [platform, setPlatform] = useState('')
   const [status, setStatus] = useState('')
@@ -189,13 +193,15 @@ export function Accounts({ accounts, caps }: { accounts: AccountRecord[]; caps: 
     </>
     if (a.cleanup_action) return a.cleanup_error
       ? <button className="text-button" onClick={() => confirm(a.cleanup_action!, a)}>重试清理</button>
-      : <span role="status">正在清理…</span>
+      : <span role="status">{a.platform === 'dy' && !pc.data?.online ? '等待本地 PC 清理' : '正在清理…'}</span>
     if (a.active_session_id) return <>
       <button className="text-button" onClick={() => setDialog({ id: a.active_session_id!, name: a.name })}>查看验证</button>
       {a.login_status === 'verified' && <button className="text-button" onClick={() => confirm('logout', a)}>登出</button>}
     </>
     return <>
-      {a.login_status !== 'verified' && <button className="text-button" disabled={session.isPending || a.busy}
+      {a.login_status !== 'verified' && <button className="text-button" disabled={session.isPending || a.busy ||
+        (a.platform === 'dy' && (pc.isError || pc.data?.state !== 'online'))}
+        title={a.platform === 'dy' ? pc.data?.error ?? undefined : undefined}
         onClick={() => session.mutate({ account: a })}>{a.login_status === 'expired' ? '重新登录' : '扫码登录'}</button>}
       <button className="text-button" disabled={a.busy || !caps.some(c => c.platform === a.platform)} onClick={() => setEditing(a)}>编辑</button>
       {a.login_status === 'verified' ? <button className="text-button" onClick={() => confirm('logout', a)}>登出</button>
@@ -204,6 +210,7 @@ export function Accounts({ accounts, caps }: { accounts: AccountRecord[]; caps: 
     </>
   }
   return <section className="task-panel task-table-panel">
+    {!trash && (!platform || platform === 'dy') && <DouyinPC />}
     <div className="table-toolbar account-toolbar">
       {trash ? <>
         <button onClick={() => setTrash(false)}><ArrowLeft size={16} />返回账号列表</button>
@@ -242,6 +249,7 @@ export function Accounts({ accounts, caps }: { accounts: AccountRecord[]; caps: 
             <td><span className={`state ${color}`}>{statuses[state]}</span>
               {a.cleanup_error && <small role="alert">{a.cleanup_error}</small>}
               {a.risk_state !== 'clear' && <small className="cell-secondary">{riskLabels[a.risk_state]}</small>}
+              {a.metadata_paused && <small className="cell-secondary">地点补查已暂停</small>}
             </td>
             <td>{dateTime(a.last_login_at)}</td>
             <td>{a.bound_tasks.length ? a.bound_tasks.map(t => <div key={t.task_id}>{t.name}</div>) : '—'}</td>
@@ -266,6 +274,10 @@ export function Accounts({ accounts, caps }: { accounts: AccountRecord[]; caps: 
         <strong>{current.name}</strong>
         <p>最近验证　{dateTime(current.last_verified_at)}（北京时间）</p>
         <p>{riskLabels[current.risk_state]}　{current.risk_reason}</p>
+        {current.platform === 'xhs' && <p>地点补查 · 连续 {current.metadata_misses ?? 0} 次未新增地点
+          {current.metadata_paused && <>，已自动暂停。<button type="button" disabled={!!current.cleanup_action}
+            onClick={() => { setDetail(undefined); confirm('metadataReset', current) }}>复核并恢复补查</button></>}
+        </p>}
         <div className="task-actions">
           <button disabled={current.busy || !!current.active_session_id || !!current.cleanup_action || session.isPending}
             onClick={() => { setDetail(undefined); session.mutate({ account: current, health: true }) }}>健康检查</button>

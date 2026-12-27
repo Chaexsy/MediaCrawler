@@ -74,6 +74,7 @@ def index_post_text(mapper, connection, row):
 
 class _LeadColumns(_TextColumns):
     image_object_keys = Column(Text)
+    video_object_key = Column(String(160))
     video_preview_key = Column(String(160))
     video_preview_source = Column(String(16))
     media_status = Column(String(16))
